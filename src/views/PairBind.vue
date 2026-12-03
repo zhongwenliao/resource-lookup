@@ -1,5 +1,5 @@
 <template>
-  <demo-page title="码对绑定" description="先扫产品PVD码（1码），再扫油墨追溯码（2码）完成配对；装箱场景可切换「出货直绑」，扫产品PVD码直接绑出货码（4码），不必先有油墨追溯码。绑定清单可导出 Excel 文档，多份文档的油墨追溯码可聚合进一个二维码，扫码即见全部配对。">
+  <demo-page title="码对绑定" description="先扫产品PVD码（1码），再扫油墨追溯码（2码）完成配对；装箱场景切换「出货直绑」，扫产品PVD码直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
     <!-- 区块 1：扫码配对（1码=产品PVD码，2码=油墨追溯码/4码=出货码，两码齐自动保存） -->
     <demo-block :index="1" title="扫码配对" description="先用扫码枪/摄像头扫产品PVD码（纯数字），再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
       <div class="doc-row">
@@ -79,7 +79,7 @@
     </demo-block>
 
     <!-- 区块 3：出货直绑清单（v8：产品装箱场景，1码 ↔ 4码 直绑记录） -->
-    <demo-block :index="3" title="出货直绑清单" description="产品装箱直绑记录（产品PVD码 → 出货码）；直绑独立于油墨配对链路，互不影响。">
+    <demo-block :index="3" title="出货直绑清单" description="产品装箱直绑记录（产品PVD码 → 出货码）；直绑独立于油墨配对链路，互不影响；溯源查询页扫出货码即展开箱内全部产品码。">
       <div class="rec-bar">
         <el-select v-model="filterDocId" size="small" class="filter-select" clearable placeholder="全部文档">
           <el-option v-for="d in docs" :key="d.id" :value="d.id" :label="d.name" />
@@ -105,11 +105,6 @@
         :current-page.sync="shipPage" />
     </demo-block>
 
-    <!-- 区块 4：聚合二维码（需求 3 入口：完整功能在 /agg 页） -->
-    <demo-block :index="4" title="聚合二维码" description="把多个文档的油墨追溯码聚合进一个二维码；内容自包含（任何扫码器可读出全部油墨追溯码），本项目扫码后自动成对展示各自的产品PVD码。">
-      <el-button type="primary" size="small" icon="el-icon-full-screen" @click="$router.push('/agg')">前往聚合二维码</el-button>
-    </demo-block>
-
     <scan-dialog :visible.sync="scanVisible" :continuous="true"
       :tip="step === 'digit' ? '对准产品PVD码（纯数字），识别后自动填入第 ① 步' : (bindMode === 'pair' ? '对准油墨追溯码，识别后自动完成本对保存' : '对准出货码，识别后自动完成本件直绑')"
       @scan="onScanCode" />
@@ -122,8 +117,7 @@
  *
  * 业务：产品 PVD 码（1码，唯一数字码）与油墨追溯码（2码）1:1 配对，归属文档，
  * 清单可导出 Excel；装箱场景切换「出货直绑」模式：扫 PVD 码直接绑出货码（4码），
- * 不必先有油墨追溯码/聚合码（ship-pairs 仓，一个 PVD 同时只在一个箱，重绑即覆盖）；
- * 聚合二维码入口跳 /agg 页。
+ * 一个 PVD 同时只在一个箱（ship-pairs 仓，重绑即覆盖），一箱可装多个 PVD 码。
  *
  * 油墨时效管控（仅油墨配对模式）：喷码油墨须每 4 小时更换，操作工点「已更换油墨」
  * 记录时间戳（localStorage 单机计时），超时（或首次未确认）锁定第 ② 步油墨追溯码

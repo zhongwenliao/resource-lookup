@@ -3,7 +3,7 @@ import Router from 'vue-router';
 
 Vue.use(Router);
 
-// 单页应用：华源湘条码追溯系统 —— 标签生成 + 扫码绑定 + 码对绑定 + 聚合二维码 + 出货绑定 + 溯源查询
+// 单页应用：华源湘条码追溯系统 —— 标签生成 + 扫码绑定 + 码对绑定（含出货直绑）+ 溯源查询
 // （hash 模式，兼容 Electron file:// 协议）
 export default new Router({
   routes: [{
@@ -21,16 +21,6 @@ export default new Router({
     name: 'PairBind',
     component: () => import(/* webpackChunkName: "pairbind" */ '@/views/PairBind.vue'),
     meta: { name: '码对绑定' }
-  }, {
-    path: '/agg',
-    name: 'AggCode',
-    component: () => import(/* webpackChunkName: "aggcode" */ '@/views/AggCode.vue'),
-    meta: { name: '聚合二维码' }
-  }, {
-    path: '/ship',
-    name: 'ShipBind',
-    component: () => import(/* webpackChunkName: "shipbind" */ '@/views/ShipBind.vue'),
-    meta: { name: '出货绑定' }
   }, {
     path: '/lookup',
     name: 'QrLookup',
