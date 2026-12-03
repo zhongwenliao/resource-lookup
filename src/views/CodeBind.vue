@@ -1,7 +1,7 @@
 <template>
   <demo-page
     title="扫码绑定"
-    description="选定检测数据表格（桌面版实时读取，检测数据更新后自动刷新，无需导入）后，先输入物料编码（必填，未输入前扫码与绑定不可用），再逐个扫描实物二维码，按表格顺序自动绑定到未绑定的合格（OK）记录并归属当前物料编码，无需手动点选与确认。外部码与本系统规则码均可绑定；绑定关系（含物料编码）保存在本机，溯源查询页扫码时优先展示绑定数据。">
+    description="选定检测数据表格（桌面版实时读取，检测数据更新后自动刷新，无需导入）后，先输入物料编码（必填，未输入前扫码与绑定不可用，扫码时校验码值第5位与物料编码一致，不一致报错拒绝绑定），再逐个扫描实物二维码，按表格顺序自动绑定到未绑定的合格（OK）记录并归属当前物料编码，无需手动点选与确认。外部码与本系统规则码均可绑定；绑定关系（含物料编码）保存在本机，溯源查询页扫码时优先展示绑定数据。">
     <!-- ==================== 区块 1：数据源表格（实时读取） ==================== -->
     <demo-block :index="1" title="数据源表格（实时读取）"
       description="桌面版选择检测数据表格文件后实时读取（不导入本机批次库）：检测设备持续导出数据时自动刷新，与标签生成页共用同一套列识别逻辑。浏览器调试模式降级为上传快照。">
@@ -37,6 +37,7 @@
         <span class="machine-tag material-tag"><span class="required-mark">*</span>物料编码</span>
         <el-input v-model="materialNo" size="small" class="material-input" clearable
           placeholder="必填：先输入物料编码，再开始扫码绑定"></el-input>
+        <span class="material-rule">校验规则：码值第5位须与物料编码首字符一致</span>
         <span v-if="!hasMaterialNo" class="material-warn">未输入物料编码时扫码与绑定不可用</span>
       </div>
       <p v-if="sourceErr" class="err-tip">{{ sourceErr }}</p>
@@ -52,7 +53,7 @@
 
     <!-- ==================== 区块 2：扫码绑定 ==================== -->
     <demo-block v-if="okRecords.length" :index="2" title="扫码绑定"
-      description="先输入物料编码（必填，未输入前扫码与绑定不可用）→ 扫描一个码 → 自动绑定到表格中第一条未绑定的合格（OK）记录并归属当前物料编码 → 扫下一个。摄像头开启后连续扫码即连续绑定；扫码枪（键盘模式）页面任意位置即扫即绑。表格仅展示 OK 记录、序号连续编排，NG 无二维码、不参与绑定也不展示；换物料编码时重新输入即可，之后扫的码归属新物料编码。">
+      description="先输入物料编码（必填，未输入前扫码与绑定不可用）→ 扫描一个码 → 自动绑定到表格中第一条未绑定的合格（OK）记录并归属当前物料编码 → 扫下一个。摄像头开启后连续扫码即连续绑定；扫码枪（键盘模式）页面任意位置即扫即绑。码值第5位字符须与物料编码首字符一致（如物料编码 a 对应码值 abcdef 的第5位必须也是 a），不一致报错拒绝绑定；表格仅展示 OK 记录、序号连续编排，NG 无二维码、不参与绑定也不展示；换物料编码时重新输入即可，之后扫的码归属新物料编码。">
       <div class="pending-bar">
         <el-button type="success" size="small" plain icon="el-icon-camera"
           :disabled="!hasMaterialNo" @click="scanVisible = true">摄像头连续扫码</el-button>
@@ -205,7 +206,7 @@ export default {
       machineColName: '', // 设备列表头名（识别成功时展示，帮用户确认认对了列）
 
       /* ---- 绑定操作 ---- */
-      materialNo: '', // 物料编码（必填门槛）：不填时扫码/绑定全部不可用，扫到的码归属该编码；换料时重新输入
+      materialNo: '', // 物料编码（必填门槛）：不填时扫码/绑定全部不可用，扫到的码归属该编码；换料时重新输入。首字符兼作码值第5位校验基准（防错料混扫）
       scanVisible: false, // 摄像头扫码弹层
       manualCode: '', // 手动输入码值（扫码不可用降级入口，回车直接绑定）
       machineLabel: '', // 整表设备标识（手动指定，如「1号机」；按数据源记忆，行级设备值优先）
@@ -559,12 +560,31 @@ export default {
       return run;
     },
     /**
+     * 物料编码首字符与码值第5位的一致性校验（防错料混扫）：
+     * 如物料编码 a ↔ 码值 abcdef 第5位必须同为 a，不一致视为扫错料拒绝绑定。
+     * 摄像头/扫码枪/手动输入三入口都经 autoBind 串行队列汇入此处，
+     * 在读库判重之前拦截：错料码不查库、不占绑定名额、不产生绑定副作用。
+     * 比对忽略大小写（物料编码手工输入易混大小写，码值字母段全大写）。
+     */
+    checkMaterialMatch (code) {
+      const material = this.materialNo.trim();
+      const ch = String(code || '').charAt(4);
+      if (!material || !ch) return true; // 无物料编码或码值不足5位时无基准可校验，放行
+      return material.charAt(0).toUpperCase() === ch.toUpperCase();
+    },
+    /**
      * 绑定执行（经 autoBind 串行调度）：码值 → 表格中第一条未绑定的 OK 记录
      * （标签只为 OK 记录生成，扫码顺序即表格顺序）。已绑定的码直接跳过，防止
      * 同一码连扫两次误占下一条（重绑路径：绑定记录中删除后重扫，被删行自动
      * 回到待绑定队头）。
      */
     async doAutoBind (c) {
+      // 第5位校验放在最前：错料码不查库不占位，直接报错
+      if (!this.checkMaterialMatch(c)) {
+        this.$message.error('扫码失败：码值第5位「' + c.charAt(4) +
+          '」与物料编码首字符「' + this.materialNo.trim().charAt(0) + '」不一致，请核对实物');
+        return;
+      }
       let old = null;
       try {
         old = await findBindingByCode(c);
@@ -797,6 +817,12 @@ export default {
 .material-warn {
   font-size: 12px;
   color: #cf1322;
+  flex-shrink: 0;
+}
+
+.material-rule {
+  font-size: 12px;
+  color: #999;
   flex-shrink: 0;
 }
 
