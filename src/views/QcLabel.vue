@@ -33,8 +33,12 @@
           <div class="stat-card ng"><span class="num">{{ stats.ng }}</span><span class="label">NG 不合格</span></div>
         </div>
 
+        <!-- 无判定列降级提示：表格没有 OK/NG 列时全部记录按合格处理 -->
+        <el-alert v-if="noJudge" type="info" :closable="false" class="no-judge-tip"
+          title="表格未识别到 OK/NG 判定列：已按「有数据即合格」导入，全部记录将生成二维码/参与绑定。"></el-alert>
+
         <!-- 列映射：判定列可手动改选，改后自动重识别其余列（历史批次载入无原始行，不显示） -->
-        <div v-if="rows.length" class="mapping-bar">
+        <div v-if="rows.length && !noJudge" class="mapping-bar">
           <span>判定列：</span>
           <el-select v-model="judgeCol" size="small" class="col-select" @change="reDetect">
             <el-option v-for="o in colOptions" :key="o.value" :label="o.label" :value="o.value"></el-option>
@@ -208,7 +212,8 @@ import {
 } from '@/common/qc-code-rules';
 // Excel 解析纯函数：生成页 / 绑定页共享的唯一实现（src/common/qc-excel.js）
 import {
-  readSheetRows, guessModelFromName, detectJudgeCol, detectOtherCols, detectMachineCol, buildRecords
+  readSheetRows, guessModelFromName, detectJudgeCol, detectOtherCols, detectMachineCol, buildRecords,
+  buildRecordsNoJudge
 } from '@/common/qc-excel';
 // 导入批次本地持久化（IndexedDB）：解析自动入库、历史批次载入/删除、规则码关联留存
 import { saveBatch, listBatches, getBatch, deleteBatch } from '@/common/qc-db';
@@ -257,6 +262,7 @@ export default {
       timeCol: -1, // 检测时间列
       measureCols: [], // 测量值列索引数组
       machineCol: -1, // 设备/机台列（表头关键词识别；-1 未识别，记录 machine 为空串）
+      noJudge: false, // 表格无 OK/NG 判定列（降级导入：全部记录视为 OK）
 
       /* ---- 结构化数据 ---- */
       records: [], // 记录：{ seq 序号, time 时间, judge 判定, measures 测量值[], machine 设备标识 }
@@ -394,16 +400,28 @@ export default {
 
     /**
      * 自动识别判定列：统计每列中 OK/NG 值的个数，取最多的一列。
-     * 完全无 OK/NG 命中才认为不是检测设备导出的数据（与绑定页 parseQcExcel 同一门槛）：
-     * 不设最低个数限制，设备刚开工时文件可能只有 1 行数据（仅 1 个判定值），也要能识别。
+     * 完全无 OK/NG 命中时降级导入（与绑定页 parseQcExcel 同一门槛）：
+     * 表格无判定列不再报错——有内容的行全部视为 OK 直接参与生成；
+     * 仅在表格完全无内容时才提示错误。
      */
     autoDetect () {
       const hit = detectJudgeCol(this.rows);
       if (!hit) {
-        this.parseErr = '未找到判定列（OK/NG），请确认这是检测设备导出的数据';
-        this.stats = null;
+        const fallback = buildRecordsNoJudge(this.rows);
+        if (!fallback.records.length) {
+          this.parseErr = '表格无有效数据行，请确认文件内容非空';
+          this.stats = null;
+          return;
+        }
+        this.noJudge = true;
+        this.timeCol = fallback.timeCol;
+        this.seqCol = fallback.seqCol;
+        this.measureCols = fallback.measureCols;
+        this.machineCol = -1;
+        this.buildRecords();
         return;
       }
+      this.noJudge = false;
       this.judgeCol = hit.col;
       this.detectOthers();
     },
@@ -765,8 +783,9 @@ export default {
     buildBtxml () {
       const list = this.okRecords;
       if (!list.length) return { error: '没有可打印的 OK 记录' };
-      // 路径优先级：手填 > Electron 内置模板（static/ 随应用打包）> 浏览器模式默认路径
-      const fallback = (this.bundledBtw.length ? this.bundledBtw[0].path : '') || DEFAULT_BTW_PATH;
+      // 路径优先级：手填 > Electron 内置模板（static/ 随应用打包）；浏览器模式无内置模板留空，
+      // 由下方 .btw 后缀校验给出「请填写模板路径」类提示（历史版本 DEFAULT_BTW_PATH 常量已删，引用一并清理）
+      const fallback = this.bundledBtw.length ? this.bundledBtw[0].path : '';
       const path = this.btwPath.trim() || fallback;
       const field = this.btwField.trim() || 'BcQrcodeData';
       if (!/\.btw$/i.test(path)) {
@@ -851,6 +870,11 @@ export default {
   margin-top: 12px;
   font-size: 13px;
   color: #f5222d;
+}
+
+/* 无判定列降级提示条：与统计卡片留出间距 */
+.no-judge-tip {
+  margin-top: 12px;
 }
 
 /* ==================== 解析结果区 ==================== */

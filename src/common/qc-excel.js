@@ -240,20 +240,194 @@ export function buildRecords (rows, mapping) {
 }
 
 /**
+ * 识别表头行（0 起）：连续两行内容重合度高的视为表头与数据交界（列位置特征相同的两行，
+ * 如「序号 时间 判定 …」连排两遍的设备导出表头）；否则回退首行是否为文本（非数值/日期）判定。
+ * 识别结果只用于无判定列时的数据行切分，不影响有判定列的正常识别路径。
+ * @param {Array<Array>} rows 原始二维数组
+ * @returns {number} 数据起始行索引（表头行数）
+ */
+export function detectHeaderRows (rows) {
+  if (!rows.length) return 0;
+  const nonEmpty = r => r.filter(v => v !== null && v !== undefined && String(v).trim() !== '');
+  const first = nonEmpty(rows[0]);
+  if (!first.length) return 0;
+  // 首行为数值/日期为主的行：没有表头，直接是数据
+  const isDataLike = first.filter(v => v instanceof Date || !isNaN(Number(v))).length > first.length / 2;
+  if (isDataLike) return 0;
+  // 连续两行重合检测：第 r 行与第 r+1 行在相同列位置都有内容且互不相同（表头连排两遍时
+  // 中文表头与单位行同列异值），且两行内容重合度高（同列同值视为同列含义）
+  for (let r = 0; r < Math.min(rows.length - 1, 10); r++) {
+    const a = nonEmpty(rows[r]);
+    const b = nonEmpty(rows[r + 1]);
+    if (!a.length || !b.length) continue;
+    let samePos = 0;
+    const minLen = Math.max(a.length, b.length);
+    let diff = 0;
+    for (let c = 0; c < Math.max(rows[r].length, rows[r + 1].length); c++) {
+      const va = rows[r][c] === null || rows[r][c] === undefined ? '' : String(rows[r][c]).trim();
+      const vb = rows[r + 1][c] === null || rows[r + 1][c] === undefined ? '' : String(rows[r + 1][c]).trim();
+      if (va && vb) {
+        samePos++;
+        if (va !== vb) diff++;
+      }
+    }
+    // 两行在多数列上都有值且多数同列异值：r 是表头、r+1 是数据开始
+    if (samePos >= minLen * 0.5 && diff >= samePos * 0.5) return r + 1;
+    // 两行同列同值为主：可能是重复表头，跳过继续找数据行
+  }
+  // 无连排表头特征：首行是文本即表头（1 行）
+  return 1;
+}
+
+/**
+ * 无判定列降级解析：有内容的行全部导入，判定一律视为 OK（无判定数据即默认合格，
+ * 绑定/生成链路无需改动）。列识别以数据行为样本：
+ *   时间列 —— Date 或可解析为日期的文本占比 > 50%（整表范围）
+ *   序号列 —— 数值且递增占比 > 80%，回退表头关键词
+ *   测量列 —— 数值占比 > 80%
+ * @param {Array<Array>} rows 原始二维数组
+ * @returns {{ records, stats, judgeCol: -1, timeCol, seqCol, measureCols, headerRows }}
+ */
+export function buildRecordsNoJudge (rows) {
+  const headerRows = detectHeaderRows(rows);
+  const dataRows = rows.slice(headerRows).filter(r => {
+    // 空行过滤：全空或全为空白字符的行不算记录
+    return r.some(v => v !== null && v !== undefined && String(v).trim() !== '');
+  });
+  const maxCol = rows.reduce((m, r) => Math.max(m, r.length), 0);
+
+  // 时间列：Date 类型或「日期文本」（yyyy-mm-dd / yyyy/m/d 等）占比 > 50%
+  let timeCol = -1;
+  for (let c = 0; c < maxCol; c++) {
+    let total = 0;
+    let dates = 0;
+    dataRows.forEach(r => {
+      const v = r[c];
+      if (v === null || v === undefined || String(v).trim() === '') return;
+      total++;
+      if (v instanceof Date || (typeof v === 'string' && /^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(v))) dates++;
+    });
+    if (total > dataRows.length * 0.5 && dates > total * 0.5) {
+      timeCol = c;
+      break;
+    }
+  }
+
+  // 序号列：数值且递增（与 detectOtherCols 同规则，样本换成 dataRows）
+  let seqCol = -1;
+  for (let c = 0; c < maxCol; c++) {
+    if (c === timeCol) continue;
+    let nums = 0;
+    let inc = 0;
+    let pairs = 0;
+    let prev = null;
+    dataRows.forEach(r => {
+      const v = r[c];
+      if (v !== null && v !== undefined && v !== '' && !isNaN(Number(v))) {
+        nums++;
+        const n = Number(v);
+        if (prev !== null) {
+          pairs++;
+          if (n > prev) inc++;
+        }
+        prev = n;
+      }
+    });
+    if (nums > dataRows.length * 0.5 && pairs > 0 && inc / pairs > 0.8) {
+      seqCol = c;
+      break;
+    }
+  }
+
+  // 单行数据回退表头关键词识别序号列（与 detectOtherCols 同规则）
+  if (seqCol < 0 && dataRows.length < 2) {
+    const seqHeaderKeys = ['序号', 'no', 'no.', 'seq', 'index', '#'];
+    for (let c = 0; c < maxCol; c++) {
+      if (c === timeCol) continue;
+      for (let r = 0; r < headerRows; r++) {
+        const v = rows[r][c];
+        const s = v === null || v === undefined ? '' : String(v).trim().toLowerCase();
+        if (s && seqHeaderKeys.indexOf(s) >= 0) {
+          seqCol = c;
+          break;
+        }
+      }
+      if (seqCol < 0) {
+        // 表头区没命中：首行同列文本即表头时也允许用首行文本判定
+        const f = rows[0] && rows[0][c];
+        const s = f === null || f === undefined ? '' : String(f).trim().toLowerCase();
+        if (s && seqHeaderKeys.indexOf(s) >= 0) seqCol = c;
+      }
+      if (seqCol >= 0) break;
+    }
+  }
+
+  // 测量列：数值占比 > 80%（排除时间/序号列）
+  const measureCols = [];
+  for (let c = 0; c < maxCol; c++) {
+    if (c === timeCol || c === seqCol) continue;
+    let total = 0;
+    let nums = 0;
+    dataRows.forEach(r => {
+      const v = r[c];
+      if (v !== null && v !== undefined && String(v).trim() !== '') {
+        total++;
+        if (!isNaN(Number(v))) nums++;
+      }
+    });
+    if (total > dataRows.length * 0.5 && nums > total * 0.8) measureCols.push(c);
+  }
+
+  // 行转记录：判定一律 OK（无判定数据即默认合格）
+  const records = dataRows.map((r, i) => {
+    let seq = '';
+    if (seqCol >= 0) {
+      const sv = r[seqCol];
+      seq = sv === null || sv === undefined ? '' : String(sv).replace(/\.0+$/, '');
+    } else {
+      seq = String(i + 1); // 无序号列时按导入顺序编号，绑定页行标识仍稳定
+    }
+    const time = timeCol >= 0 ? formatTimeVal(r[timeCol]) : '';
+    const measures = measureCols.map(c => formatMeasureVal(r[c]));
+    return { seq, time, judge: 'OK', measures, machine: '' };
+  });
+  return {
+    records,
+    stats: { total: records.length, ok: records.length, ng: 0 },
+    judgeCol: -1,
+    timeCol,
+    seqCol,
+    measureCols,
+    headerRows
+  };
+}
+
+/**
  * 一站式解析：文件二进制 → 列识别 → 结构化记录（绑定页直接消费）。
  * @param {ArrayBuffer} buf 文件二进制
  * @param {string} name 文件名（型号猜测用）
- * @returns {{ rows, fileName, model, judgeCol, timeCol, seqCol, measureCols, machineCol, records, stats }}
- *   machineCol 为设备/机台列索引（-1 未识别，绑定页以整表手动标识兜底）
- * @throws {Error} 判定列未识别（非检测设备导出数据）或工作簿解析失败
+ * @returns {{ rows, fileName, model, judgeCol, timeCol, seqCol, measureCols, machineCol, records, stats, noJudge }}
+ *   machineCol 为设备/机台列索引（-1 未识别，绑定页以整表手动标识兜底）；
+ *   noJudge 为 true 表示表格无 OK/NG 判定列（降级导入：有内容的行全部视为 OK）
+ * @throws {Error} 表格完全无内容（空表）或工作簿解析失败
  */
 export function parseQcExcel (buf, name) {
   const rows = readSheetRows(buf);
   const hit = detectJudgeCol(rows);
-  // 完全无 OK/NG 命中才认为不是检测设备导出的数据（与生成页 autoDetect 同一门槛）：
-  // 不设最低个数限制，设备刚开工时文件可能只有 1 行数据（仅 1 个判定值），也要能识别
+  // 无判定列降级：有内容的行全部导入、判定视为 OK——用户表格千差万别，
+  // 「没有 OK/NG 就拒绝」会把无判定列的简单表格挡在门外，与「有字符就能导入」需求冲突
   if (!hit) {
-    throw new Error('未找到判定列（OK/NG），请确认这是检测设备导出的数据');
+    const fallback = buildRecordsNoJudge(rows);
+    if (!fallback.records.length) {
+      throw new Error('表格无有效数据行，请确认文件内容非空');
+    }
+    return Object.assign({
+      rows,
+      fileName: name,
+      model: guessModelFromName(name),
+      machineCol: -1,
+      noJudge: true
+    }, fallback, { headerRows: undefined });
   }
   const others = detectOtherCols(rows, hit.col);
   const machineCol = detectMachineCol(rows, hit.col, others.timeCol, others.seqCol, others.measureCols);

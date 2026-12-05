@@ -43,6 +43,10 @@
         <div class="stat-card ng"><span class="num">{{ stats.ng }}</span><span class="label">NG 不合格</span></div>
         <div class="stat-card bound"><span class="num">{{ bindings.length }}</span><span class="label">已绑定</span></div>
       </div>
+
+      <!-- 无判定列降级提示：表格没有 OK/NG 列时全部记录按合格处理，照常参与扫码绑定 -->
+      <el-alert v-if="noJudge" type="info" :closable="false" class="no-judge-tip"
+        title="表格未识别到 OK/NG 判定列：已按「有数据即合格」导入，全部记录参与扫码绑定。"></el-alert>
     </demo-block>
 
     <!-- ==================== 区块 2：扫码绑定 ==================== -->
@@ -187,6 +191,7 @@ export default {
       parseErr: '', // 解析错误提示，空串表示无错误
       machineCol: -1, // 表格自带设备/机台列索引（-1 未识别，用整表设备标识兜底）
       machineColName: '', // 设备列表头名（识别成功时展示，帮用户确认认对了列）
+      noJudge: false, // 表格无 OK/NG 判定列（降级导入：全部记录视为 OK，仅提示不拦截）
 
       /* ---- 绑定操作 ---- */
       scanVisible: false, // 摄像头扫码弹层
@@ -411,6 +416,8 @@ export default {
         return;
       }
       this.parseErr = '';
+      // 无判定列降级：noJudge 为 true 时表格没有 OK/NG 列（全部记录视为 OK）
+      this.noJudge = parsed.noJudge === true;
       // 预计算行标识后缀（seq 优先、空序号回退全量下标，与保存端/历史数据 recordKey 规则一致）：
       // 行绑定匹配从「indexOf 全表扫描 + 遍历绑定数组」的 O(行数×绑定数) 降为 O(1) 查表
       for (let i = 0; i < parsed.records.length; i++) {
@@ -713,6 +720,11 @@ export default {
   margin-top: 14px;
   display: flex;
   gap: 12px;
+}
+
+/* 无判定列降级提示条：与统计卡片留出间距 */
+.no-judge-tip {
+  margin-top: 12px;
 }
 
 .stat-card {
