@@ -9,9 +9,21 @@
 
 ## 1. 项目概览
 
-检测设备导出的 Excel 质检数据 → 合格品（OK）一物一码二维码标签打印的 **Windows 桌面工具**（Electron + Vue 2），附带扫码溯源查询页。
+华源湘条码追溯系统：检测设备导出的 Excel 质检数据 → 一物一码二维码标签打印 + 条码绑定关系管理 + 溯源查询的 **Windows 桌面工具**（Electron 41 + Vue 2）。
 
-核心链路：Excel 解析（SheetJS）→ OK 记录筛选 → 二维码生成（编码规则一物一码，KBWK@@##*!%YMMDDXXXXX）→ 标签排版打印（标签打印机 / A4 / BarTender BTXML）。溯源查询页识别两种内容模式：明文文本 / 编码规则。
+**功能页**（hash 路由，`src/router.js`）：
+
+| 路由 | 页面 | 职责 |
+|---|---|---|
+| `/` | QcLabel | 标签生成：Excel → OK 记录 → 编码规则码 → 二维码标签打印 |
+| `/bind` | CodeBind | 扫码绑定：实时读取检测表格，扫实物码绑定检测记录（物料编码必填，码值第 5 位须与物料编码首字符一致） |
+| `/pair` | PairBind | 码对绑定：油墨配对（1↔2）+ 出货直绑（1↔4）+ 油墨 4 小时时效管控 |
+| `/lookup` | QrLookup | 溯源查询：扫码/粘贴关联检索本机库（绑定记录 / 出货箱展开 / 码对）+ 明文/规则码解析 |
+
+**核心绑定链路**（v2.0 起，聚合码已移除）：
+- 产品PVD码（1码，纯数字）↔ 油墨追溯码（2码）：`pair-bindings` 仓 1:1
+- 产品PVD码（1码）→ 出货码（4码）：`ship-pairs` 仓直绑（装箱场景，一个产品同时只在一个箱，一箱可装多件）
+- 溯源查询扫出货码 → 展开箱内全部产品码；扫产品码/油墨码 → 码对详情 + 所在出货箱
 
 **目标环境**：Windows x64、中文环境（用户路径、文件名可能含中文，所有文件读写必须显式指定 `utf8` 编码）。
 
@@ -40,26 +52,31 @@
 
 ```
 electron/            主进程（CommonJS require）
-  main.js            窗口创建、IPC handler、BarTender 探测与调起
+  main.js            窗口创建、IPC handler（btw:/excel:/license:）、BarTender 探测与调起
   preload.js         contextBridge 白名单（window.electronAPI）
-  license.js         授权状态机（试用期 + 激活码，HMAC 防篡改）
-  license-core.js    机器码 / 签名核心
-  keygen.js          授权码生成工具
+  license.js         授权状态机（试用期 3 天 + 激活码，HMAC 防篡改）
+  license-core.js    机器码 / 签名核心（SECRET 修改会使已发授权码全部失效）
+  keygen.js          注册机（供方使用，不随包分发：files 已排除）
 src/                 渲染进程（ES Module import）
-  views/             页面级组件：QcLabel.vue（生成）、QrLookup.vue（溯源）
-  components/        通用组件：DemoPage / DemoBlock / LicenseGate
+  views/             页面级组件：QcLabel / CodeBind / PairBind / QrLookup
+  components/        通用组件：DemoPage / DemoBlock / LicenseGate / ScanDialog（摄像头扫码）
   common/            跨页面共享模块（见 §4.3）
-static/              随包分发资源：.btw 模板
+static/              随包分发资源：.btw 模板（asarUnpack 解包供 BarTender 读取）
 build/ config/       webpack 构建配置（vue-cli 2 模板，非必要不动）
+build-res/           打包资源：应用图标
 openspec/            spec-driven 变更流程（changes/ 进行中，specs/ 归档）
-docs/                文档与图示
 ```
 
 **新增代码归属规则**：
 
 1. 仅单个页面使用的逻辑 → 放该 view 内部
-2. **生成端与解析端共用的规则/常量/编解码函数 → 必须放 `src/common/qc-code-rules.js`**（单一事实来源，防止两端规则漂移，这是本项目核心设计）
+2. **多页共用的规则/常量/编解码/解析函数 → 必须放 `src/common/` 对应模块**（单一事实来源，防止两端规则漂移，这是本项目核心设计）
 3. 需要系统能力（文件、进程、注册表、临时目录）→ 一律主进程 + IPC，**禁止**在渲染进程开启 nodeIntegration 或直接 require node 模块
+
+**应用身份（与旧版质检二维码生成器隔离，勿改回）**：
+
+- `package.json`：`name: huayuanxiang-trace`、`version: 2.0.0+`、`build.appId: com.huayuanxiang.trace`
+- appId 决定 Windows 卸载注册表 GUID，改回旧值（`com.qclabel.generator`）会与「质检二维码标签生成器」互相覆盖安装
 
 ---
 
@@ -72,7 +89,7 @@ docs/                文档与图示
   1. `electron/main.js`：`ipcMain.handle('域:动作', handler)`
   2. `electron/preload.js`：`contextBridge.exposeInMainWorld` 暴露方法
   3. 渲染进程调用
-- IPC 通道命名：`域:动作`，如 `btw:list-templates`、`license:get-state`
+- IPC 通道命名：`域:动作`，现有通道：`btw:list-templates`、`btw:print-btxml`、`excel:pick-file`、`excel:stat-file`、`excel:read-file`、`excel:export-file`、`license:get-state`、`license:activate`
 - 主进程 handler 统一返回 `{ ok: boolean, error?: string }`，**不向渲染层抛异常**
 - 付费/授权相关能力（如打印），**主进程侧必须二次校验授权状态**（纵深防御，参考 `btw:print-btxml` 的实现）
 
@@ -88,11 +105,23 @@ if (window.electronAPI && window.electronAPI.printBtxml) {
 }
 ```
 
-### 4.3 共享模块约定
+### 4.3 共享模块约定（src/common/）
 
-- `qc-code-rules.js`：二维码编码规则（映射表、拼码/拆段），生成端与解析端共用；新增颜色/阶段/组件词条只改这一处
-- `qc-db.js`：IndexedDB 轻封装（库名 `qc-label-db` v2，仓库 `import-batches`），所有接口返回 Promise，失败由调用方降级提示、不阻断主流程；只存记录明细，不存二维码图片
-- `qr-parse.js`：二维码内容解析
+- `qc-code-rules.js`：编码规则单一事实来源——编码规则码映射表与拼码/拆段（`splitRuleCode`）、数字码判定（`isDigitCode`）；生成端与解析端共用，新增颜色/阶段/组件词条只改这一处
+- `qc-excel.js`：Excel 解析管线（判定列识别 → 时间/序号/测量/设备列识别 → 行转记录），生成页与绑定页共用；**无 OK/NG 判定列时降级导入**（`buildRecordsNoJudge`：有内容的行全部视为 OK，`noJudge: true` 标记）
+- `qc-db.js`：IndexedDB 轻封装（库名 `qc-label-db`，**当前 DB_VERSION 9**），所有接口返回 Promise，失败由调用方降级提示、不阻断主流程。仓库：
+  - `batch-meta` / `batch-records` / `rule-codes`（v5 批次拆仓 + 规则码倒排索引）
+  - `code-bindings`（扫码绑定记录快照，v4 起按 sourceKey 检索）
+  - `bind-docs`（绑定文档分组）/ `pair-bindings`（1↔2 码对）/ `ship-pairs`（1↔4 出货直绑）
+  - `agg-codes` / `shipment-codes`：**已废弃，v9 起不再创建/读写**（存量旧仓保留不删，勿新建依赖）
+- `qr-parse.js`：二维码内容解析（text 明文 / rule 规则码两种模式，agg 已移除）
+- `scanner-gun.js`：扫码枪（HID 键盘模式）全局输入监听，绑定/配对/查询三页共用
+
+### 4.4 本机持久化键
+
+- IndexedDB（`qc-label-db`）：批次、绑定、码对、出货直绑（见上）
+- localStorage：`qc-lookup-history`（查询历史）、`qc-ink-changed-at`（油墨更换时间戳）、`qc-bind-source-path`（数据源路径记忆）、`qc-bind-machine-map`（设备标识记忆）
+- 授权状态：主进程 `{userData}/license.json`（productName 命名目录，两软件天然隔离）
 
 ---
 
@@ -110,12 +139,16 @@ if (window.electronAPI && window.electronAPI.printBtxml) {
 
 - **编码规则**：`KBWK@@##*!%YMMDDXXXXX` = 项目+组件+试制阶段+颜色+供方/原材/阳极供方首字母+年月日+五位流水码（自动 +1）
 - 码值映射（阶段 V3→3/V4→4/VN1→5/VN2→6/LV→7；颜色 锖色→Q/银色→Y；月份 10/11/12→A/B/C）只在 `qc-code-rules.js` 定义
-- OK/NG 判定：自动识别 OK/NG 占比最高的判定列；**NG 记录不生成二维码**（防误贴，不可破坏）
+- **码型约定**：产品PVD码（1码）= 纯数字 ≥4 位（`isDigitCode`）；油墨追溯码（2码）= 非纯数字的单行码；出货码（4码）= 单行码；判定用 `isDigitCode` 区分，勿用长度/前缀硬猜
+- OK/NG 判定：自动识别 OK/NG 占比最高的判定列；**NG 记录不生成二维码、不参与绑定**（防误贴，不可破坏）；表格无判定列时降级为「有数据即合格」（UI 须提示 `noJudge`）
+- 扫码绑定页物料编码门槛：未输入物料编码时摄像头/扫码枪/手动绑定全部拦截；**码值第 5 位必须与物料编码首字符一致**（忽略大小写），不一致报错拒绝绑定（防错料混扫）
+- 油墨 4 小时时效（仅 PairBind 油墨配对模式）：喷码油墨须每 4 小时更换，超时/未确认锁定第 ② 步油墨码录入；时间戳存 localStorage（单机计时）
 - **BTXML 陷阱**：写临时文件必须加 UTF-8 BOM（`'\ufeff' + xml`），否则 BarTender 按 ANSI 误读中文
 - `.btw` 是闭源二进制格式，只能经 BTXML 通道驱动 BarTender，无法前端生成
 - `BarTend.exe` 探测顺序：PATH → 常见安装目录 → 注册表 `HKLM\SOFTWARE\Seagull Scientific\BarTender`
 - 打包路径：`app.isPackaged` 时 static 资源在 `app.asar.unpacked/dist/static`（asarUnpack 解包，外部程序才能读）
-- 授权状态机：首次启动 → trial（3 天）→ expired（需激活码）→ activated；`license.json` 带 HMAC 签名，篡改即判 expired
+- 授权状态机：首次启动 → trial（3 天）→ expired（需激活码）→ activated；`license.json` 带 HMAC 签名，篡改即判 expired；授权码 = 机器码 + SECRET 的 HMAC（`keygen.js` 生成）
+- Excel 读取：绑定页实时读取数据源文件（轮询 mtime，变化才重读全文件）；设备写一半导致的解析失败属暂态，保留旧数据等下轮重试
 
 ---
 
@@ -144,8 +177,10 @@ npm run electron:build # 打 NSIS 安装包 → release/华源湘条码追溯系
 - [ ] 未使用 Vue 3 / Element Plus / ES2019+ 语法（`?.`、`??` 等）
 - [ ] ESLint 通过（无分号、单引号、standard 风格）
 - [ ] 浏览器模式（`npm run dev`）不报 `window.electronAPI` 未定义（已判空降级）
-- [ ] 生成端/解析端规则改动只落在 `qc-code-rules.js` 一处
+- [ ] 生成端/解析端规则改动只落在 `src/common/` 共享模块一处
 - [ ] 新增 IPC 遵循 `域:动作` 命名，返回 `{ ok, error }`，preload 已同步暴露
+- [ ] IndexedDB 结构变更：DB_VERSION 已递增，只增仓不改旧仓，废弃仓不再读写
 - [ ] 文件读写显式 `utf8`；生成 BTXML 已加 BOM
 - [ ] 中文路径/文件名场景可用（Windows 中文环境）
-- [ ] 未破坏"NG 不生成二维码"与授权主进程二次校验两条业务红线
+- [ ] 未破坏业务红线：NG 不生成二维码/不参与绑定、授权主进程二次校验、扫码绑定物料编码第 5 位校验
+- [ ] 未改回旧应用身份（appId `com.huayuanxiang.trace`，与质检二维码生成器共存）
