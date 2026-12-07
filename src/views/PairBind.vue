@@ -2,9 +2,11 @@
   <demo-page title="码对绑定" description="产品PVD码（1码）支持从表格文件按行顺序自动带出（绑定成功自动下延到下一个未绑定码），也可扫码/手动输入；再扫油墨追溯码（2码）完成配对，装箱场景切换「出货直绑」直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
     <!-- 区块 1：扫码配对（1码=产品PVD码，2码=油墨追溯码/4码=出货码，两码齐自动保存） -->
     <demo-block :index="1" title="扫码配对" description="产品PVD码可从表格文件按行顺序自动带出（绑定成功自动下延），也可扫码枪/摄像头扫描或手动输入；再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
-      <!-- 产品PVD码表格数据源：桌面版实时读取（轮询 mtime 自动刷新），浏览器降级为上传快照 -->
+      <!-- 产品PVD码表格数据源（按绑定模式各自记忆）：桌面版实时读取（轮询 mtime 自动刷新），
+           浏览器降级为上传快照；切换绑定模式自动恢复该模式上次选的表格 -->
       <div v-if="hasExcelApi" class="source-bar">
-        <el-button type="primary" size="small" icon="el-icon-folder-opened" @click="pickFile">选择PVD表格</el-button>
+        <el-button type="primary" size="small" icon="el-icon-folder-opened" @click="pickFile">
+          选择{{ bindMode === 'pair' ? '油墨' : '出货' }}PVD表格</el-button>
         <el-button size="small" icon="el-icon-refresh" :loading="reading" @click="reloadSource(true)">立即刷新</el-button>
         <el-switch v-model="liveOn" active-text="实时监听"></el-switch>
         <el-button v-if="sourcePath" size="small" icon="el-icon-close" @click="clearSource">清除</el-button>
@@ -15,7 +17,7 @@
       <div v-else class="source-bar">
         <el-upload action="#" accept=".xlsx,.xls" :auto-upload="false" :show-file-list="false"
           :on-change="onFileChange" class="source-upload">
-          <el-button size="small" icon="el-icon-upload2">上传PVD表格</el-button>
+          <el-button size="small" icon="el-icon-upload2">上传{{ bindMode === 'pair' ? '油墨' : '出货' }}PVD表格</el-button>
         </el-upload>
         <span v-if="sourceName" class="source-path" :title="sourceName">{{ sourceName }}</span>
         <span v-if="pvdErr" class="source-err">{{ pvdErr }}</span>
@@ -204,8 +206,10 @@ const INK_WINDOW_MS = 4 * 60 * 60 * 1000; // 油墨时效窗口：4 小时
 const INK_LS_KEY = 'qc-ink-changed-at'; // 上次更换油墨时间戳（localStorage，单机计时）
 // 实时监听轮询间隔（ms）：stat 只探测 mtime，变化才重读全文件（与扫码绑定页同节奏）
 const POLL_INTERVAL = 3000;
-// 码对页数据源路径记忆键（与扫码绑定页 qc-bind-source-path 分开，两页可绑不同文件）
-const PVD_SOURCE_PATH_KEY = 'qc-pair-source-path';
+// 码对页数据源路径记忆键（JSON map：bindMode → 路径）：
+// 油墨配对与出货直绑各自选各自的 PVD 表格（产线与装箱用的表不同），互不覆盖；
+// 与扫码绑定页 qc-bind-source-path 也分开
+const PVD_SOURCE_PATH_KEY = 'qc-pair-source-paths';
 
 export default {
   components: { DemoPage, DemoBlock, ScanDialog },
@@ -430,27 +434,45 @@ export default {
       }
       this.setSource(r.path);
     },
-    /** 设定数据源：更新记忆并强制重读，随后进入实时监听 */
+    /** 设定数据源：按当前绑定模式记忆路径并强制重读，随后进入实时监听 */
     setSource (path) {
       this.sourcePath = path;
       this.sourceName = this.baseName(path);
       this.lastMtime = 0; // 归零强制下一次读取（换文件后旧 mtime 无意义）
       this.sourceErr = '';
       try {
-        localStorage.setItem(PVD_SOURCE_PATH_KEY, path);
+        const map = this.loadSourceMap();
+        map[this.bindMode] = path;
+        localStorage.setItem(PVD_SOURCE_PATH_KEY, JSON.stringify(map));
       } catch (e) { /* 存储不可用：仅本次会话记忆路径，不影响功能 */ }
       this.reloadSource(true);
       this.startPolling();
     },
-    /** 恢复上次使用的 PVD 表格（重进页面自动回到实时读取状态） */
+    /** 读取数据源路径记忆 map（localStorage 不可用或损坏时返回空 map） */
+    loadSourceMap () {
+      try {
+        const raw = localStorage.getItem(PVD_SOURCE_PATH_KEY);
+        if (raw) {
+          const map = JSON.parse(raw);
+          return (map && typeof map === 'object') ? map : {};
+        }
+        // 旧版单值键迁移：v2.0 早期两模式共用一个表格记忆（qc-pair-source-path），
+        // 升级后读不到会静默丢表格——一次性搬进新 map 的当前模式档位
+        const legacy = localStorage.getItem('qc-pair-source-path');
+        if (legacy) {
+          localStorage.setItem(PVD_SOURCE_PATH_KEY, JSON.stringify({ pair: legacy }));
+          localStorage.removeItem('qc-pair-source-path');
+          return { pair: legacy };
+        }
+        return {};
+      } catch (e) {
+        return {};
+      }
+    },
+    /** 恢复当前绑定模式上次使用的 PVD 表格（重进页面/切模式自动回到实时读取状态） */
     restoreSource () {
       if (!this.hasExcelApi) return;
-      let path = '';
-      try {
-        path = localStorage.getItem(PVD_SOURCE_PATH_KEY) || '';
-      } catch (e) {
-        path = '';
-      }
+      const path = this.loadSourceMap()[this.bindMode] || '';
       if (path) this.setSource(path);
     },
     /**
@@ -582,7 +604,7 @@ export default {
       return parts[parts.length - 1] || path;
     },
     /** 清除数据源：停轮询、清队列与记忆（回到纯手动模式，localStorage 记忆一并删除）；
-     * 连绑循环检测到队列清空会自动退出 */
+     * 连绑循环检测到队列清空会自动退出；记忆按绑定模式分别删除 */
     clearSource () {
       this.stopPolling();
       this.autoRun = false;
@@ -593,15 +615,27 @@ export default {
       this.pvdErr = '';
       this.pvdCodes = [];
       try {
-        localStorage.removeItem(PVD_SOURCE_PATH_KEY);
+        // 只删当前模式的记忆：另一模式选过的表格保留（两模式表格本就各自独立）
+        const map = this.loadSourceMap();
+        delete map[this.bindMode];
+        localStorage.setItem(PVD_SOURCE_PATH_KEY, JSON.stringify(map));
       } catch (e) { /* 存储不可用：仅本次会话生效 */ }
     },
 
     /* ---------- 绑定模式与油墨时效 ---------- */
-    /** 切换绑定模式：中断连绑并清空重扫，避免上一模式的半输入码串到新流程 */
+    /** 切换绑定模式：中断连绑、清空重扫，并恢复该模式自己上次选的 PVD 表格
+     *（油墨配对与出货直绑表格各自独立，切过去就是该模式上次的工作状态） */
     onModeChange () {
       this.autoRun = false;
       this.clearPair();
+      this.stopPolling();
+      this.sourcePath = '';
+      this.sourceName = '';
+      this.sourceErr = '';
+      this.pvdErr = '';
+      this.pvdCodes = [];
+      this.lastMtime = 0;
+      this.restoreSource();
     },
     /** 记录「已更换油墨」：写 localStorage 开始/重置 4 小时时效，解锁第 ② 步录入 */
     confirmInk () {
