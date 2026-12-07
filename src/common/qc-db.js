@@ -16,7 +16,8 @@
  * - v6 码对绑定与汇总码（华源湘条码追溯）新增三仓（只增不改旧仓，无历史数据迁移）：
  *   - `bind-docs`：绑定文档 { id, name, createdAt, note }，码对与汇总的分组单位
  *   - `pair-bindings`：码对绑定 { id, digitCode, labelCode, docId, docName, createdAt }，
- *     产品PVD码 ↔ 油墨追溯码 1:1（唯一性由 savePairBinding 写入前清理维护，重绑即覆盖）
+ *     产品PVD码 ↔ 油墨追溯码多对一（一个油墨码挂多个 PVD，唯一性由 savePairBinding
+ *     写入前按 digitCode 清理维护，重绑即覆盖；油墨码不清——同一油墨连续配对多件）
  *   - `agg-codes`：汇总码 { id, title, content, codes[], createdAt }，
  *     codes 用 multiEntry 索引支撑「成员码 → 所在汇总」反查；content 索引支撑扫码精确回查
  * - v7 四级套娃绑定链（1产品码↔2追溯码 → 3聚合码 → 4出货码）：
@@ -656,9 +657,10 @@ export function deleteDocCascade (id) {
 /* ==================== 码对绑定（pair-bindings 仓库） ==================== */
 
 /**
- * 写入一条码对绑定（产品PVD码 ↔ 油墨追溯码 1:1）：
- * 同 digitCode 与同 labelCode 的旧绑定在同一事务内先删除再写入——
- * 一个 PVD 码只绑一个油墨追溯码、一个油墨追溯码只挂一个 PVD 码，重绑即覆盖。
+ * 写入一条码对绑定（产品PVD码 ↔ 油墨追溯码）：
+ * 仅同 digitCode 的旧绑定在同一事务内先删除再写入——一个 PVD 码只绑一个油墨追溯码
+ * （重绑即覆盖）；油墨追溯码不清，同一油墨码可连续挂多个 PVD（喷油墨后逐件配对，
+ * 油墨码扫一次即可连续使用，不因新绑定挤掉旧关系）。
  * @param {object} pair { digitCode, labelCode, docId, docName, createdAt }
  *   docId 为所属绑定文档 id（未选文档存 null，展示「未分组」）；docName 存快照免二次关联
  * @returns {Promise<void>}
@@ -682,10 +684,8 @@ export function savePairBinding (pair) {
       const cursor = req.result;
       if (cursor) {
         const b = cursor.value;
-        // PVD 码全数字无大小写问题；油墨追溯码按大写宽松比对（容错手动输入大小写差异）
-        const sameDigit = String(b.digitCode || '') === digit;
-        const sameLabel = String(b.labelCode || '').toUpperCase() === label.toUpperCase();
-        if (sameDigit || sameLabel) cursor.delete();
+        // 只清同 PVD 码旧关系；油墨码按原样保留大小写（同油墨多 PVD 是合法状态）
+        if (String(b.digitCode || '') === digit) cursor.delete();
         cursor.continue();
       } else {
         store.put(rec);
@@ -699,7 +699,7 @@ export function savePairBinding (pair) {
 
 /**
  * 按产品PVD码查码对绑定。
- * @param {string} code 产品PVD码（纯数字）
+ * @param {string} code 产品PVD码（字母/数字组合，历史数据兼容纯数字）
  * @returns {Promise<object|null>} 码对 { id, digitCode, labelCode, docId, docName, createdAt }；无绑定返回 null
  */
 export function findPairByDigit (code) {
@@ -743,6 +743,35 @@ export function findPairByLabel (code) {
         if (!hit) cursor.continue();
       } else {
         resolve(hit);
+      }
+    };
+    tx.onerror = () => reject(tx.error || new Error('查询码对绑定失败'));
+    tx.onabort = () => reject(tx.error || new Error('查询码对绑定已中止'));
+  }));
+}
+
+/**
+ * 按油墨追溯码查全部码对绑定（一个油墨码挂多个 PVD：扫一次油墨码列出全部配对产品）。
+ * 比对统一大写（与 savePairBinding 写入约定一致），按绑定时间正序（配对先后）排列。
+ * @param {string} code 油墨追溯码
+ * @returns {Promise<Array<object>>} 码对数组（无绑定返回空数组）
+ */
+export function findPairsByLabel (code) {
+  const target = String(code || '').trim().toUpperCase();
+  if (!target) return Promise.resolve([]);
+  return openDb().then(db => new Promise((resolve, reject) => {
+    const out = [];
+    const tx = db.transaction(PAIR_STORE, 'readonly');
+    const req = tx.objectStore(PAIR_STORE).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        const b = cursor.value;
+        if (String(b.labelCode || '').toUpperCase() === target) out.push(b);
+        cursor.continue();
+      } else {
+        out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+        resolve(out);
       }
     };
     tx.onerror = () => reject(tx.error || new Error('查询码对绑定失败'));
@@ -887,7 +916,7 @@ export function saveShipPair (rec) {
 
 /**
  * 按产品PVD码查出货直绑（扫 1码 → 这个产品装进了哪个箱）。
- * @param {string} code 产品PVD码（纯数字）
+ * @param {string} code 产品PVD码（字母/数字组合，历史数据兼容纯数字）
  * @returns {Promise<object|null>} 直绑记录；无绑定返回 null
  */
 export function findShipPairByDigit (code) {

@@ -59,9 +59,28 @@
         </p>
       </template>
 
-      <!-- 码对绑定命中：产品PVD码 ↔ 油墨追溯码 1:1 绑定（双向查询）+ 所在出货箱反查 -->
+      <!-- 码对绑定命中：产品PVD码 ↔ 油墨追溯码绑定（双向查询）+ 所在出货箱反查；
+           一个油墨码挂多个 PVD 时以表格列出全部配对产品 -->
       <template v-else-if="result.mode === 'pair'">
-        <template v-if="result.data.pair">
+        <template v-if="result.data.labelPairs && result.data.labelPairs.length">
+          <p class="multi-pair-tip">该油墨追溯码已配对 {{ result.data.labelPairs.length }} 个产品：</p>
+          <el-table :data="result.data.labelPairs" size="mini" border class="multi-pair-table">
+            <el-table-column type="index" label="#" width="50" align="center" />
+            <el-table-column prop="digitCode" label="产品PVD码" min-width="150" />
+            <el-table-column prop="createdAt" label="配对时间" width="170" />
+            <el-table-column label="所在出货箱" min-width="120">
+              <template slot-scope="{ row }">
+                <span v-if="row.shipBox">{{ row.shipBox.shipmentCode }}</span>
+                <span v-else class="no-related">未装箱</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <p class="bind-source">
+            本次扫描的是油墨追溯码（反向查到全部配对产品）；码对管理：
+            <router-link to="/pair" class="bind-manage-link">码对绑定</router-link>
+          </p>
+        </template>
+        <template v-else-if="result.data.pair">
           <div class="record-grid">
             <div class="record-cell"><span class="k">产品PVD码</span><span class="v">{{ result.data.pair.digitCode || '-' }}</span></div>
             <div class="record-cell"><span class="k">油墨追溯码</span><span class="v">{{ result.data.pair.labelCode || '-' }}</span></div>
@@ -223,10 +242,10 @@ import DemoBlock from '@/components/DemoBlock';
 import ScanDialog from '@/components/ScanDialog';
 import { createScannerGun } from '@/common/scanner-gun';
 import { parseQrContent } from '@/common/qr-parse';
-import { isDigitCode, pad2 } from '@/common/qc-code-rules';
+import { isPvdCode, pad2 } from '@/common/qc-code-rules';
 import {
   findByRuleCode, findBindingByCode,
-  findPairByDigit, findPairByLabel, findPairsByDigits,
+  findPairByDigit, findPairsByDigits, findPairsByLabel,
   findShipPairByDigit, findShipPairsByShipment
 } from '@/common/qc-db';
 
@@ -390,28 +409,48 @@ export default {
         this.upsertHistory(text, 'shipbox', data);
         return;
       }
-      // 码对绑定（双向）：先按产品PVD码查（纯数字），再按油墨追溯码反向查；
-      // 命中任一方向都带上「该产品码所在的出货箱」一并展示（直绑一 PVD 一箱）
+      // 码对绑定（双向）：先按产品PVD码查，再按油墨追溯码反向查（一个油墨码挂多个
+      // PVD，反查列出全部配对产品）；命中任一方向都带上「该产品码所在的出货箱」
       let pair = null;
+      let labelPairs = null; // 油墨码反查的多配对结果（单配对时为 null，走 pair 字段展示）
       try {
         pair = await findPairByDigit(text);
-        if (!pair) pair = await findPairByLabel(text);
+        if (!pair) {
+          const list = await findPairsByLabel(text);
+          if (list.length === 1) {
+            pair = list[0];
+          } else if (list.length > 1) {
+            labelPairs = list;
+          }
+        }
       } catch (e) {
         pair = null;
       }
       if (seq !== this._querySeq) return;
-      if (pair) {
-        let shipBox = null;
-        try {
-          shipBox = await findShipPairByDigit(pair.digitCode);
-        } catch (e) {
-          shipBox = null;
+      if (pair || labelPairs) {
+        // 每条配对带上各自产品码所在的出货箱（直绑一 PVD 一箱）
+        const attachBox = async p => {
+          try {
+            return await findShipPairByDigit(p.digitCode);
+          } catch (e) {
+            return null;
+          }
+        };
+        if (labelPairs) {
+          for (let i = 0; i < labelPairs.length; i++) {
+            labelPairs[i].shipBox = await attachBox(labelPairs[i]);
+          }
+        } else {
+          pair.shipBox = await attachBox(pair);
         }
         if (seq !== this._querySeq) return;
         const data = {
           pair: pair,
-          role: String(text).toUpperCase() === String(pair.labelCode).toUpperCase() ? 'label' : 'digit',
-          shipBox: shipBox
+          labelPairs: labelPairs,
+          role: labelPairs || !pair
+            ? 'label'
+            : (String(text).toUpperCase() === String(pair.labelCode).toUpperCase() ? 'label' : 'digit'),
+          shipBox: pair ? pair.shipBox : null
         };
         this.customComponent = '';
         this.relatedHits = null;
@@ -420,7 +459,7 @@ export default {
         return;
       }
       // 未建码对绑定的产品PVD码：反查出货直绑（这个产品可能直接装了箱）
-      if (isDigitCode(text)) {
+      if (isPvdCode(text)) {
         let shipBox = null;
         try {
           shipBox = await findShipPairByDigit(text);
@@ -839,6 +878,18 @@ export default {
   margin: 8px 0 0;
   font-size: 13px;
   color: #999;
+}
+
+/* 油墨码多配对展示：提示行 + 配对产品表 */
+.multi-pair-tip {
+  margin: 8px 0 8px;
+  font-size: 13px;
+  color: #333;
+  font-weight: 600;
+}
+
+.multi-pair-table {
+  margin-bottom: 8px;
 }
 
 /* ==================== 最近查询区 ==================== */

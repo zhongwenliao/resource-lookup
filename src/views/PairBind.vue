@@ -56,7 +56,7 @@
           </span>
         </template>
         <el-input v-else v-model="digitInput" size="small" class="code-input"
-          placeholder="产品PVD码（纯数字），扫码或手动输入" @keyup.enter.native="saveCurrent" />
+          placeholder="产品PVD码（字母/数字组合），扫码或手动输入" @keyup.enter.native="saveCurrent" />
         <el-button size="small" icon="el-icon-camera" @click="openScan">摄像头</el-button>
       </div>
       <div class="code-row" :class="{ active: step === 'label' }">
@@ -66,14 +66,23 @@
           :disabled="bindMode === 'pair' && inkExpired" @keyup.enter.native="saveCurrent" />
         <el-button size="small" icon="el-icon-camera" :disabled="bindMode === 'pair' && inkExpired"
           @click="openScan">摄像头</el-button>
+        <!-- 第②步保留提示：保存成功后码值留在框内，换新码才需要清空 -->
+        <el-button v-if="labelRetained" type="text" size="mini" class="label-clear"
+          @click="clearPair">换新码</el-button>
       </div>
       <div class="btn-row">
         <el-button type="primary" size="small" :loading="saving" @click="saveCurrent">
           {{ bindMode === 'pair' ? '保存配对' : '保存直绑' }}</el-button>
         <el-button size="small" @click="clearPair">清空重扫</el-button>
-        <span class="tip-text">扫码枪在页面任意位置扫码，自动填入当前高亮步骤；{{ bindMode === 'pair' ? '配对成功后自动进入下一对' : '直绑成功后自动进入下一件' }}</span>
+        <span class="tip-text">扫码枪在页面任意位置扫码；{{ bindMode === 'pair' ? '油墨码保存后保留，扫下一个产品PVD码即自动配对' : '出货码保存后保留，扫下一个产品PVD码即自动装箱' }}</span>
       </div>
       <div v-if="lastMsg.text" class="pair-msg" :class="'msg-' + lastMsg.type">{{ lastMsg.text }}</div>
+      <!-- 自动连绑状态条：扫一次油墨码/出货码后整表自动绑定，可随时停止 -->
+      <div v-if="autoRun" class="pair-msg msg-ok auto-run-bar">
+        <i class="el-icon-loading"></i>
+        <span>{{ autoRunText }}</span>
+        <el-button type="danger" size="mini" plain @click="stopAutoRun">停止连绑</el-button>
+      </div>
       <!-- 队列全部绑定完成提示（有表格且当前模式全部绑完时展示） -->
       <div v-if="pvdCodes.length && !nextPvdRow" class="pair-msg msg-ok">表格队列已全部绑定完成，可更换表格文件继续（切换绑定模式后队列按新模式重新计算）</div>
     </demo-block>
@@ -135,7 +144,7 @@
     </demo-block>
 
     <scan-dialog :visible.sync="scanVisible" :continuous="true"
-      :tip="step === 'digit' ? '对准产品PVD码（纯数字），识别后自动填入第 ① 步' : (bindMode === 'pair' ? '对准油墨追溯码，识别后自动完成本对保存' : '对准出货码，识别后自动完成本件直绑')"
+      :tip="step === 'digit' ? '对准产品PVD码，识别后自动配对/装箱' : (bindMode === 'pair' ? '对准油墨追溯码，识别后自动完成本对保存' : '对准出货码，识别后自动完成本件直绑')"
       @scan="onScanCode" />
   </demo-page>
 </template>
@@ -144,39 +153,43 @@
 /**
  * 码对绑定页（双输入框两步配对 + 出货直绑 + 油墨时效管控）
  *
- * 业务：产品 PVD 码（1码，唯一数字码）与油墨追溯码（2码）1:1 配对，归属文档，
- * 清单可导出 Excel；装箱场景切换「出货直绑」模式：扫 PVD 码直接绑出货码（4码），
- * 一个 PVD 同时只在一个箱（ship-pairs 仓，重绑即覆盖），一箱可装多个 PVD 码。
+ * 业务：产品 PVD 码（1码，字母/数字组合）与油墨追溯码（2码）配对（一个油墨码连续挂
+ * 多个 PVD，喷油墨后逐件配对），归属文档，清单可导出 Excel；装箱场景切换「出货直绑」
+ * 模式：扫 PVD 码直接绑出货码（4码），一个 PVD 同时只在一个箱（ship-pairs 仓，重绑即
+ * 覆盖），一箱可装多个 PVD 码。
  *
  * 油墨时效管控（仅油墨配对模式）：喷码油墨须每 4 小时更换，操作工点「已更换油墨」
  * 记录时间戳（localStorage 单机计时），超时（或首次未确认）锁定第 ② 步油墨追溯码
  * 录入（输入框/摄像头禁用、扫码枪/摄像头扫码拒绝），确认后重新计时解锁。
  *
- * 产品PVD码表格读取（按顺序下延）：选择 PVD 表格后按内容识别纯数字列并按行顺序
- * 提取码值队列，第 ① 步自动带出「队列中第一个未绑定」的码（配对模式查 pair-bindings、
- * 直绑模式查 ship-pairs，两条链路的「已绑」互不干扰）；保存成功后队列自动下延到
+ * 产品PVD码表格读取（按顺序下延）：选择 PVD 表格后按内容识别 PVD 码列（字母/数字
+ * 组合，如 HN0116B23H）并按行顺序提取码值队列，第 ① 步自动带出「队列中第一个未绑定」
+ * 的码（配对模式查 pair-bindings、直绑模式查 ship-pairs，两条链路的「已绑」互不干扰）；保存成功后队列自动下延到
  * 下一个未绑定码，全程只需扫第 ② 步。已绑定码自动跳过，删除绑定后该码回到队头；
  * 桌面版轮询 mtime 实时读取（检测设备持续导出自动刷新），浏览器降级为上传快照。
  * 手动扫码/输入仍可覆盖队头（重绑特定码场景），「回到队头」按钮一键恢复顺序。
  *
  * 交互约定：
  * - 绑定模式 radio 切换「油墨配对（1↔2）」/「出货直绑（1↔4）」，切换即清空重扫
- * - 有表格时第 ① 步自动带出队头码，扫到第 ② 步码（非纯数字）直接按第 ② 步处理；
- *   第 ② 步扫到纯数字码必是误扫 PVD（PVD 是唯一纯数字码型），拒绝并提示
+ * - 第 ② 步码保存后保留（同一油墨码连续配对多件 / 同一出货码连续装多件）：
+ *   保存只清第 ① 步，扫到下一个产品PVD码即自动保存，无需重扫油墨码/箱码、
+ *   也无需点保存按钮；「换新码」按钮（或清空重扫）才清第 ② 步
+ * - 有表格时第 ① 步自动带出队头码，扫到不在队列中的码视为第 ② 步码（连续扫码节奏）；
+ *   第 ② 步扫到表格队列中的码必是误扫 PVD，拒绝并提示
  * - 扫码枪/摄像头扫码按当前步骤（step）填入对应输入框；两码齐自动保存并进入下一对/件
  * - 手动输入可点「保存配对/保存直绑」；「清空重扫」重置两框
  * - 文档为「选择或输入名称」：已存在则归属，新名称自动创建（输入即建，无需先管理文档）
- * - 重绑即覆盖：savePairBinding 先删同 PVD 码/同油墨追溯码旧关系再写入；
- *   saveShipPair 先删同 PVD 码旧直绑再写入
+ * - 重绑即覆盖：savePairBinding 只删同 PVD 码旧关系（油墨码不清，一码挂多 PVD）；
+ *   saveShipPair 只删同 PVD 码旧直绑再写入（一个 PVD 同时只在一个箱）
  */
 import XLSX from 'xlsx';
 import DemoPage from '@/components/DemoPage';
 import DemoBlock from '@/components/DemoBlock';
 import ScanDialog from '@/components/ScanDialog';
-// 数字码校验：绑定页与溯源查询页共用的唯一判定（src/common/qc-code-rules.js）
-import { isDigitCode } from '@/common/qc-code-rules';
+// PVD/数字码判定与规则码拆段：多页共用的唯一判定（src/common/qc-code-rules.js）
+import { isPvdCode, isDigitCode, splitRuleCode } from '@/common/qc-code-rules';
 // Excel 解析管线（与生成页/绑定页共用的唯一实现，防止解析规则漂移）：
-// PairBind 只借用其读表与列识别结果，在原始 rows 上自识别 PVD 纯数字列
+// PairBind 只借用其读表与列识别结果，在原始 rows 上自识别 PVD 码列
 import { parseQcExcel } from '@/common/qc-excel';
 // 扫码枪（USB/蓝牙 HID 键盘模式）全局输入监听，与绑定页共用同一实现
 import { createScannerGun } from '@/common/scanner-gun';
@@ -202,7 +215,7 @@ export default {
       docs: [], // 既有文档（下拉选项）
       docInput: '', // 所属文档名（可输入创建）
       bindMode: 'pair', // 绑定模式：pair 油墨配对（1↔2）/ ship 出货直绑（1↔4）
-      digitInput: '', // ① 产品PVD码（纯数字，两模式共用）
+      digitInput: '', // ① 产品PVD码（字母/数字组合，两模式共用）
       labelInput: '', // ② 油墨追溯码（pair 模式）/ 出货码（ship 模式）
       step: 'digit', // 当前扫码步骤：digit 待扫 PVD 码 / label 待扫第 ② 步码
       scanVisible: false,
@@ -226,6 +239,7 @@ export default {
       sourceErr: '', // 文件访问错误（被移动/删除等），空串正常
       pvdErr: '', // 表格解析/PVD列识别错误，空串正常
       pvdCodes: [], // 表格按行顺序提取的 PVD 码队列 [{ code, pos }]（pos=行序，展示用）
+      autoRun: false, // 自动连绑进行中（扫一次油墨码/出货码后整表自动逐条绑定）
       lastRefreshAt: '' // 上次成功刷新时间（提示用）
     };
   },
@@ -303,6 +317,22 @@ export default {
         if (bound[this.pvdCodes[i].code]) done++;
       }
       return done + ' / ' + this.pvdCodes.length;
+    },
+    /**
+     * 第 ② 步是否为「保留码」状态：保存成功后码值留在框内等待配下一件，
+     * 展示「换新码」入口（清空重扫），避免误以为还在等待第 ② 步扫码
+     */
+    labelRetained () {
+      return !!this.labelInput.trim() && this.step === 'digit';
+    },
+    /** 自动连绑状态条文案（autoRun 为 true 时展示在消息区上方） */
+    autoRunText () {
+      if (!this.autoRun) return '';
+      const next = this.nextPvdRow ? this.nextPvdRow.code : '';
+      return next
+        ? '自动连绑进行中：' + (this.bindMode === 'pair' ? '油墨码' : '出货码') + ' ' +
+          this.labelInput.trim() + '，正在绑 ' + next + '…点击「停止连绑」可中断'
+        : '自动连绑完成：表格队列已全部绑定';
     }
   },
   watch: {
@@ -343,6 +373,7 @@ export default {
     clearInterval(this._inkTimer);
     this._inkTimer = null;
     this.stopPolling(); // 路由切走清理轮询定时器，避免后台空转
+    this.autoRun = false; // 组件销毁即中断自动连绑（循环体每轮检查该标志后退出）
   },
   methods: {
     indexAt (i) {
@@ -486,9 +517,10 @@ export default {
     },
     /**
      * 解析表格并提取 PVD 码队列（按行顺序）。借用 parseQcExcel 的读表与列识别，
-     * 在原始 rows 上自识别「纯数字码列」：统计每列命中 isDigitCode 的非空单元格数，
-     * 取最多的一列——并列时比该列命中单元格的数字总长（序号列 1~4 位递增短号、
-     * PVD 码 ≥4 位长号，长度区分可靠）。识别不到时提示但不报错（可手动扫码绑定）。
+     * 在原始 rows 上自识别「PVD 码列」：统计每列命中 isPvdCode（字母/数字组合 ≥4 位，
+     * 如 HN0116B23H）的非空单元格数，取最多的一列——并列时比该列命中单元格的
+     * 总字符长度（PVD 码长号 vs 序号短号）。中文表头列/规则码列（含符号）不会命中，
+     * 识别不到时提示但不报错（可手动扫码绑定）。
      */
     applyPvdTable (u8, name) {
       let parsed = null;
@@ -511,12 +543,12 @@ export default {
           const v = rows[r][c];
           if (v === null || v === undefined || String(v).trim() === '') continue;
           const s = String(v).trim();
-          if (isDigitCode(s)) {
+          if (isPvdCode(s)) {
             count++;
             lenSum += s.length;
           }
         }
-        // 命中更多者优先；并列时数字总长更长者为 PVD 列（序号列短、PVD 码长）
+        // 命中更多者优先；并列时总长更长者为 PVD 列（长码 vs 序号短号）
         if (count > bestCount || (count === bestCount && count > 0 && lenSum > bestLen)) {
           bestCount = count;
           bestCol = c;
@@ -525,7 +557,7 @@ export default {
       }
       if (bestCol < 0 || bestCount === 0) {
         this.pvdCodes = [];
-        this.pvdErr = '表格中未识别到产品PVD码列（纯数字 ≥4 位），请核对文件内容';
+        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合 ≥4 位，如 HN0116B23H），请核对文件内容';
         return;
       }
       const queue = [];
@@ -533,11 +565,11 @@ export default {
         const v = rows[r][bestCol];
         if (v === null || v === undefined) continue;
         const s = String(v).trim();
-        if (isDigitCode(s)) queue.push({ code: s, pos: queue.length });
+        if (isPvdCode(s)) queue.push({ code: s, pos: queue.length });
       }
       if (!queue.length) {
         this.pvdCodes = [];
-        this.pvdErr = '表格中未识别到产品PVD码列（纯数字 ≥4 位），请核对文件内容';
+        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合 ≥4 位，如 HN0116B23H），请核对文件内容';
         return;
       }
       this.pvdErr = '';
@@ -549,9 +581,11 @@ export default {
       const parts = String(path || '').split(/[\\/]/);
       return parts[parts.length - 1] || path;
     },
-    /** 清除数据源：停轮询、清队列与记忆（回到纯手动模式，localStorage 记忆一并删除） */
+    /** 清除数据源：停轮询、清队列与记忆（回到纯手动模式，localStorage 记忆一并删除）；
+     * 连绑循环检测到队列清空会自动退出 */
     clearSource () {
       this.stopPolling();
+      this.autoRun = false;
       this.sourcePath = '';
       this.sourceName = '';
       this.lastMtime = 0;
@@ -564,8 +598,9 @@ export default {
     },
 
     /* ---------- 绑定模式与油墨时效 ---------- */
-    /** 切换绑定模式：清空重扫，避免上一模式的半输入码串到新流程 */
+    /** 切换绑定模式：中断连绑并清空重扫，避免上一模式的半输入码串到新流程 */
     onModeChange () {
+      this.autoRun = false;
       this.clearPair();
     },
     /** 记录「已更换油墨」：写 localStorage 开始/重置 4 小时时效，解锁第 ② 步录入 */
@@ -595,46 +630,59 @@ export default {
     },
     /**
      * 按当前步骤填码：
-     * - 无表格（手动模式）：digit 步只收纯数字，label 步按模式收第 ② 步码，两码齐自动保存
-     * - 有表格（顺序下延模式）：第 ① 步由队头自动带出，digit 步扫到的码分三种情况——
-     *   ① 非纯数字：必是第 ② 步码（PVD 是唯一纯数字码型），直接按第 ② 步处理（连扫免按键）；
-     *   ② 纯数字且等于队头码：视为重新确认第 ① 步（正常不出现，容错处理）；
-     *   ③ 纯数字但非队头码：若在队列中且未绑定则临时允许（跳序绑定），不在队列中则拒绝
-     *     （非本表格的码，防扫错对象）；拒绝时保持队头不动。
+     * - 第 ② 步码（油墨码/出货码）保存后保留：同一油墨码连续配对多个产品、
+     *   同一出货码连续装多件，扫下一个产品PVD码即自动保存（免点按钮）
+     * - 有表格（顺序下延模式）：第 ① 步队头自动带出，码值按「是否在 PVD 队列」分流——
+     *   ① 在队列且未绑定：队头码视为确认、非队头码允许跳序（warn 提示）；
+     *     第 ② 步已有保留码时直接自动保存（连扫节奏：PVD → 油墨 → PVD → 油墨…）
+     *   ② 在队列但已绑定：拒绝（重绑请先在绑定清单删除）；
+     *   ③ 不在队列：视为第 ② 步码（油墨追溯码/出货码），队头码自动补位
+     * - 无表格（手动模式）：digit 步只收 isPvdCode 且结构上非规则码的码
+     *   （splitRuleCode 命中即拒绝，防止把纯字母数字的规则码误当 PVD）
      * pair 模式下油墨时效过期（或未确认）时第 ② 步录入一律拒绝
      */
     fillByStep (raw) {
       const code = String(raw || '').trim();
       if (!code) return;
+      // 自动连绑进行中忽略人工扫码：循环正在逐条写库，人工介入会产生并发保存
+      // 与错序绑定；先点「停止连绑」再手动操作
+      if (this.autoRun) {
+        return this.say('warn', '自动连绑进行中，已忽略本次扫码；如需手动操作请先点击「停止连绑」');
+      }
       if (this.step === 'digit') {
-        // 有表格：队头已带出，扫到的码按类型分流（详见方法注释）
+        // 有表格：队头已带出，按队列成员关系分流（详见方法注释）
         if (this.nextPvdRow) {
-          // 非纯数字 → 直接按第 ② 步处理（连扫第 ① 步位置也能继续，容错节奏）
-          if (!isDigitCode(code)) {
-            this.digitInput = this.nextPvdRow.code;
-            return this.fillLabelStep(code);
+          const inQueue = this.pvdCodes.some(p => p.code === code);
+          if (inQueue && this.boundDigitSet[code]) {
+            return this.say('warn', '该产品PVD码已绑定，重绑请先在绑定清单中删除：' + code);
           }
-          if (code === this.nextPvdRow.code) {
-            this.digitInput = code;
-            this.step = 'label';
-            return this.say('ok', '产品PVD码已确认：' + code + '，请扫' +
-              (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
-          }
-          // 跳序：扫的是队列里后面未绑定的码，允许临时绑定（队列进度由「已绑」实时判定）
-          const inQueue = this.pvdCodes.some(p => p.code === code) && !this.boundDigitSet[code];
           if (inQueue) {
             this.digitInput = code;
+            if (this.labelInput.trim()) {
+              // 第 ② 步保留码还在：扫到新产品PVD码即自动完成本对/件（免点保存按钮）
+              return this.saveCurrent();
+            }
             this.step = 'label';
+            if (code === this.nextPvdRow.code) {
+              return this.say('ok', '产品PVD码已确认：' + code + '，请扫' +
+                (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+            }
             return this.say('warn', '已跳序录入（不在队头）：' + code + '，请扫' +
               (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
           }
-          return this.say('warn', '该码不在表格队列或已绑定，队头码为 ' + this.nextPvdRow.code + '，已忽略：' + code);
+          // 不在队列：连续扫码节奏下必是第 ② 步码，队头码自动补位后按第 ② 步处理
+          this.digitInput = this.nextPvdRow.code;
+          return this.fillLabelStep(code);
         }
-        // 无表格：原手动流程
-        if (!isDigitCode(code)) {
-          return this.say('warn', '第 ① 步应扫产品PVD码（纯数字），已忽略：' + code);
+        // 无表格：手动模式，PVD 判定 = 字母/数字组合且不是规则码
+        if (!isPvdCode(code) || splitRuleCode(code)) {
+          return this.say('warn', '第 ① 步应扫产品PVD码（字母/数字组合，如 HN0116B23H），已忽略：' + code);
         }
         this.digitInput = code;
+        if (this.labelInput.trim()) {
+          // 第 ② 步保留码还在：扫到新产品PVD码即自动完成本对/件（免点保存按钮）
+          return this.saveCurrent();
+        }
         this.step = 'label';
         this.say('ok', '产品PVD码已录入：' + code + '，请扫' +
           (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
@@ -643,9 +691,10 @@ export default {
       this.fillLabelStep(code);
     },
     /**
-     * 第 ② 步统一入口（digit 步扫码与 label 步扫码共用）：
+     * 第 ② 步统一入口（digit 步转发与 label 步扫码共用）：
      * 收油墨追溯码/出货码，两码齐即自动保存（扫码连扫节奏无需再点按钮）；
-     * 扫到纯数字码必是误扫 PVD（PVD 是唯一纯数字码型），拒绝并提示
+     * 扫到表格队列中的码必是误扫 PVD；纯数字码按领域规则不可能是油墨追溯码
+     *（油墨码非纯数字），也按疑似 PVD 拒绝
      */
     fillLabelStep (raw) {
       const code = String(raw || '').trim();
@@ -656,6 +705,10 @@ export default {
       if (this.bindMode === 'ship' && code.indexOf('\n') >= 0) {
         return this.say('warn', '出货码应为单行码，请核对后重扫');
       }
+      if (this.pvdCodes.some(p => p.code === code)) {
+        return this.say('warn', '第 ② 步应扫' +
+          (this.bindMode === 'pair' ? '油墨追溯码' : '出货码') + '，扫到的是表格中的产品PVD码，已忽略：' + code);
+      }
       if (isDigitCode(code)) {
         return this.say('warn', '第 ② 步应扫' +
           (this.bindMode === 'pair' ? '油墨追溯码' : '出货码') + '，扫到的是纯数字码（疑似产品PVD码），已忽略：' + code);
@@ -665,7 +718,42 @@ export default {
           '与产品PVD码相同，请扫' + (this.bindMode === 'pair' ? '标签上的码' : '箱上的码'));
       }
       this.labelInput = code;
-      this.saveCurrent(); // 两码齐自动保存
+      this.saveCurrent(); // 两码齐自动保存（保存成功后启动自动连绑，见 savePair/saveDirect）
+    },
+    /* ---------- 自动连绑（扫一次油墨码/出货码后整表自动逐条绑定） ---------- */
+    /**
+     * 启动自动连绑：第 ② 步保留码不变，表格队列逐条「队头 PVD ↔ 保留码」自动保存。
+     * 循环体串行 async：每轮等 savePair/saveDirect 落库刷新完成后再取新队头；
+     * 退出条件（任一满足即停）：队列绑完 / 油墨时效过期（pair 模式）/ 保存失败 /
+     * 用户点「停止连绑」或「清空重扫」（autoRun 置 false）/ 切换绑定模式 / 表格被清空。
+     * 每轮间隔让出主线程（await 本身即让出），UI 可实时刷新队头与进度。
+     */
+    async startAutoRun () {
+      if (this.autoRun) return;
+      this.autoRun = true;
+      while (this.autoRun) {
+        // 退出条件：无表格队列 / 无保留的第 ② 步码 / 油墨超时（pair 模式锁定录入）
+        if (!this.pvdCodes.length || !this.labelInput.trim() ||
+          (this.bindMode === 'pair' && this.inkExpired)) {
+          this.autoRun = false;
+          break;
+        }
+        const target = this.nextPvdRow;
+        if (!target) break; // 队列已全部绑定：连绑完成
+        this.digitInput = target.code; // 队头码进第 ① 步（UI 可见当前正在绑的码）
+        const ok = this.bindMode === 'pair'
+          ? await this.savePair()
+          : await this.saveDirect();
+        if (!ok) break; // 保存失败（含被校验拒绝）：停止连绑，保留现场人工处理
+      }
+      this.autoRun = false;
+      if (this.pvdCodes.length && !this.nextPvdRow) {
+        this.say('ok', '自动连绑完成：表格队列已全部绑定');
+      }
+    },
+    /** 停止自动连绑（停止后保留第 ② 步码与队头现场，可手动继续或换码） */
+    stopAutoRun () {
+      this.autoRun = false;
     },
     /* ---------- 保存分流 ---------- */
     saveCurrent () {
@@ -674,34 +762,44 @@ export default {
     },
     /* ---------- 配对保存（需求 1 + 2） ---------- */
     clearPair () {
+      this.autoRun = false; // 清空重扫即中断自动连绑
       this.digitInput = '';
       this.labelInput = '';
       this.step = 'digit';
       this.say('', '');
     },
+    /**
+     * 保存配对。返回 true=已落库（自动连绑循环据此继续）、false=空输入/校验拒绝/保存失败。
+     * 成功后油墨码保留、只清第 ① 步；有表格队列时自动启动/延续连绑
+     *（首对由扫码/手动触发，后续各对全部自动，直到队列绑完或被中断）。
+     */
     async savePair () {
       let digit = this.digitInput.trim();
       const label = this.labelInput.trim();
       // 表格模式：第 ① 步未录入（只读展示未经过扫码确认）时自动取队头码，
       // 手动输入第 ② 步码后直接回车/点保存也能按顺序完成绑定
       if (!digit && this.nextPvdRow) digit = this.nextPvdRow.code;
-      if (!digit && !label) return;
+      if (!digit && !label) return false;
       if (!digit || !label) {
-        return this.say('warn', digit ? '还差油墨追溯码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
+        this.say('warn', digit ? '还差油墨追溯码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
+        return false;
       }
-      if (!isDigitCode(digit)) {
-        return this.say('warn', '产品PVD码应为纯数字（≥4 位）：' + digit);
+      if (!isPvdCode(digit) || splitRuleCode(digit)) {
+        this.say('warn', '产品PVD码应为字母/数字组合（≥4 位，如 HN0116B23H）：' + digit);
+        return false;
       }
       if (digit === label) {
-        return this.say('warn', '两个码相同，请核对后重扫');
+        this.say('warn', '两个码相同，请核对后重扫');
+        return false;
       }
       if (this.inkExpired) {
-        return this.say('warn', '油墨已超过 4 小时（或未确认），请更换油墨并点击「已更换油墨」后保存');
+        this.say('warn', '油墨已超过 4 小时（或未确认），请更换油墨并点击「已更换油墨」后保存');
+        return false;
       }
       this.saving = true;
       try {
         const doc = await this.resolveDoc();
-        // 重绑即覆盖：savePairBinding 内部先删同 PVD 码/同油墨追溯码旧关系再写入
+        // 重绑即覆盖：savePairBinding 只删同 PVD 码旧关系（油墨码不清，一码挂多 PVD）
         await savePairBinding({
           digitCode: digit,
           labelCode: label,
@@ -711,38 +809,54 @@ export default {
         });
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
-        this.say('ok', '配对成功：' + digit + ' ↔ ' + label +
-          (doc.docName ? '（' + doc.docName + '）' : '（未分组）') +
-          (this.pvdCodes.length ? '，下一个：' + (this.nextPvdRow ? this.nextPvdRow.code : '队列已全部绑定') : ''));
-        // 自动进入下一对：清空两框、回到第 ① 步（扫码连扫节奏）
+        // 油墨码保留（同一油墨连续配对多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
-        this.labelInput = '';
         this.step = 'digit';
+        if (this.nextPvdRow) {
+          // 队列还有未绑定码：提示下一个并启动/延续自动连绑（首对成功即开始整表连绑）
+          this.say('ok', '配对成功：' + digit + ' ↔ ' + label +
+            (doc.docName ? '（' + doc.docName + '）' : '') + '，下一个：' + this.nextPvdRow.code);
+          if (!this.autoRun) this.startAutoRun();
+        } else {
+          this.say('ok', '配对成功：' + digit + ' ↔ ' + label +
+            (doc.docName ? '（' + doc.docName + '）' : '') +
+            (this.pvdCodes.length ? '，表格队列已全部绑定' : ''));
+        }
+        return true;
       } catch (e) {
         this.say('warn', '保存失败：' + e.message);
+        return false;
       } finally {
         this.saving = false;
       }
     },
     /* ---------- 出货直绑保存（v8：1码 ↔ 4码 装箱直绑） ---------- */
+    /**
+     * 保存出货直绑。返回 true=已落库（自动连绑循环据此继续）、false=校验拒绝或保存失败。
+     * 成功后出货码保留（同一箱连续装多件）、只清第 ① 步；有表格队列时自动启动/延续连绑。
+     */
     async saveDirect () {
       let digit = this.digitInput.trim();
       const ship = this.labelInput.trim();
       // 表格模式：第 ① 步未录入（只读展示未经过扫码确认）时自动取队头码，
       // 手动输入第 ② 步码后直接回车/点保存也能按顺序完成绑定
       if (!digit && this.nextPvdRow) digit = this.nextPvdRow.code;
-      if (!digit && !ship) return;
+      if (!digit && !ship) return false;
       if (!digit || !ship) {
-        return this.say('warn', digit ? '还差出货码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
+        this.say('warn', digit ? '还差出货码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
+        return false;
       }
-      if (!isDigitCode(digit)) {
-        return this.say('warn', '产品PVD码应为纯数字（≥4 位）：' + digit);
+      if (!isPvdCode(digit) || splitRuleCode(digit)) {
+        this.say('warn', '产品PVD码应为字母/数字组合（≥4 位，如 HN0116B23H）：' + digit);
+        return false;
       }
       if (ship.indexOf('\n') >= 0) {
-        return this.say('warn', '出货码应为单行码，请核对后重扫');
+        this.say('warn', '出货码应为单行码，请核对后重扫');
+        return false;
       }
       if (digit === ship) {
-        return this.say('warn', '两个码相同，请核对后重扫');
+        this.say('warn', '两个码相同，请核对后重扫');
+        return false;
       }
       this.saving = true;
       try {
@@ -757,15 +871,23 @@ export default {
         });
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
-        this.say('ok', '直绑成功：' + digit + ' → ' + ship +
-          (doc.docName ? '（' + doc.docName + '）' : '（未分组）') +
-          (this.pvdCodes.length ? '，下一个：' + (this.nextPvdRow ? this.nextPvdRow.code : '队列已全部绑定') : ''));
-        // 自动进入下一件：清空两框、回到第 ① 步
+        // 出货码保留（同一箱连续装多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
-        this.labelInput = '';
         this.step = 'digit';
+        if (this.nextPvdRow) {
+          // 队列还有未绑定码：提示下一个并启动/延续自动连绑（首件成功即开始整表连绑）
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship +
+            (doc.docName ? '（' + doc.docName + '）' : '') + '，下一个：' + this.nextPvdRow.code);
+          if (!this.autoRun) this.startAutoRun();
+        } else {
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship +
+            (doc.docName ? '（' + doc.docName + '）' : '') +
+            (this.pvdCodes.length ? '，表格队列已全部绑定' : ''));
+        }
+        return true;
       } catch (e) {
         this.say('warn', '保存失败：' + e.message);
+        return false;
       } finally {
         this.saving = false;
       }
@@ -938,6 +1060,19 @@ export default {
 
   .danger-link {
     padding: 0;
+  }
+}
+
+/* 第②步「换新码」入口：保留码状态下展示，避免误解为还在等待第②步扫码 */
+.label-clear {
+  padding: 0;
+  color: #cf1322;
+}
+
+/* 自动连绑状态条：与消息条同布局，动作按钮靠右 */
+.auto-run-bar {
+  .el-button {
+    margin-left: auto;
   }
 }
 
