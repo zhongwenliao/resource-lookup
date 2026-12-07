@@ -1,7 +1,25 @@
 <template>
-  <demo-page title="码对绑定" description="先扫产品PVD码（1码），再扫油墨追溯码（2码）完成配对；装箱场景切换「出货直绑」，扫产品PVD码直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
+  <demo-page title="码对绑定" description="产品PVD码（1码）支持从表格文件按行顺序自动带出（绑定成功自动下延到下一个未绑定码），也可扫码/手动输入；再扫油墨追溯码（2码）完成配对，装箱场景切换「出货直绑」直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
     <!-- 区块 1：扫码配对（1码=产品PVD码，2码=油墨追溯码/4码=出货码，两码齐自动保存） -->
-    <demo-block :index="1" title="扫码配对" description="先用扫码枪/摄像头扫产品PVD码（纯数字），再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
+    <demo-block :index="1" title="扫码配对" description="产品PVD码可从表格文件按行顺序自动带出（绑定成功自动下延），也可扫码枪/摄像头扫描或手动输入；再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
+      <!-- 产品PVD码表格数据源：桌面版实时读取（轮询 mtime 自动刷新），浏览器降级为上传快照 -->
+      <div v-if="hasExcelApi" class="source-bar">
+        <el-button type="primary" size="small" icon="el-icon-folder-opened" @click="pickFile">选择PVD表格</el-button>
+        <el-button size="small" icon="el-icon-refresh" :loading="reading" @click="reloadSource(true)">立即刷新</el-button>
+        <el-switch v-model="liveOn" active-text="实时监听"></el-switch>
+        <el-button v-if="sourcePath" size="small" icon="el-icon-close" @click="clearSource">清除</el-button>
+        <span v-if="sourcePath" class="source-path" :title="sourcePath">{{ sourcePath }}</span>
+        <span v-if="pvdProgress" class="source-progress">进度 {{ pvdProgress }}</span>
+        <span v-if="sourceErr || pvdErr" class="source-err">{{ sourceErr || pvdErr }}</span>
+      </div>
+      <div v-else class="source-bar">
+        <el-upload action="#" accept=".xlsx,.xls" :auto-upload="false" :show-file-list="false"
+          :on-change="onFileChange" class="source-upload">
+          <el-button size="small" icon="el-icon-upload2">上传PVD表格</el-button>
+        </el-upload>
+        <span v-if="sourceName" class="source-path" :title="sourceName">{{ sourceName }}</span>
+        <span v-if="pvdErr" class="source-err">{{ pvdErr }}</span>
+      </div>
       <div class="doc-row">
         <span class="row-label">所属文档</span>
         <el-select v-model="docInput" filterable allow-create default-first-option clearable
@@ -25,10 +43,19 @@
         <el-button v-if="inkExpired || !inkChangedAt" type="danger" size="mini" @click="confirmInk">已更换油墨</el-button>
         <el-button v-else type="text" size="mini" class="ink-reset" @click="confirmInk">已更换油墨？点击重置计时</el-button>
       </div>
-      <!-- 步骤行：当前待扫码步骤高亮；扫码枪在页面任意位置扫码自动填入高亮输入框 -->
+      <!-- 步骤行：当前待扫码步骤高亮；有表格时第①步自动带出队头码（只读展示），扫码枪/摄像头
+           此步扫到第②步码型直接按第②步处理；无表格时保持原手动输入流程 -->
       <div class="code-row" :class="{ active: step === 'digit' }">
         <span class="row-label step-tag">① 产品PVD码</span>
-        <el-input v-model="digitInput" size="small" class="code-input"
+        <template v-if="nextPvdRow">
+          <el-input :value="nextPvdRow.code" size="small" class="code-input" readonly>
+            <template slot="append">#{{ nextPvdRow.pos + 1 }}</template>
+          </el-input>
+          <span v-if="digitInput && digitInput !== nextPvdRow.code" class="off-queue-tip">
+            当前录入 {{ digitInput }}（跳序），<el-button type="text" size="mini" @click="clearPair">回到队头</el-button>
+          </span>
+        </template>
+        <el-input v-else v-model="digitInput" size="small" class="code-input"
           placeholder="产品PVD码（纯数字），扫码或手动输入" @keyup.enter.native="saveCurrent" />
         <el-button size="small" icon="el-icon-camera" @click="openScan">摄像头</el-button>
       </div>
@@ -47,6 +74,8 @@
         <span class="tip-text">扫码枪在页面任意位置扫码，自动填入当前高亮步骤；{{ bindMode === 'pair' ? '配对成功后自动进入下一对' : '直绑成功后自动进入下一件' }}</span>
       </div>
       <div v-if="lastMsg.text" class="pair-msg" :class="'msg-' + lastMsg.type">{{ lastMsg.text }}</div>
+      <!-- 队列全部绑定完成提示（有表格且当前模式全部绑完时展示） -->
+      <div v-if="pvdCodes.length && !nextPvdRow" class="pair-msg msg-ok">表格队列已全部绑定完成，可更换表格文件继续（切换绑定模式后队列按新模式重新计算）</div>
     </demo-block>
 
     <!-- 区块 2：绑定清单（需求 2：两码体现在文档上，可导出 Excel） -->
@@ -123,8 +152,17 @@
  * 记录时间戳（localStorage 单机计时），超时（或首次未确认）锁定第 ② 步油墨追溯码
  * 录入（输入框/摄像头禁用、扫码枪/摄像头扫码拒绝），确认后重新计时解锁。
  *
+ * 产品PVD码表格读取（按顺序下延）：选择 PVD 表格后按内容识别纯数字列并按行顺序
+ * 提取码值队列，第 ① 步自动带出「队列中第一个未绑定」的码（配对模式查 pair-bindings、
+ * 直绑模式查 ship-pairs，两条链路的「已绑」互不干扰）；保存成功后队列自动下延到
+ * 下一个未绑定码，全程只需扫第 ② 步。已绑定码自动跳过，删除绑定后该码回到队头；
+ * 桌面版轮询 mtime 实时读取（检测设备持续导出自动刷新），浏览器降级为上传快照。
+ * 手动扫码/输入仍可覆盖队头（重绑特定码场景），「回到队头」按钮一键恢复顺序。
+ *
  * 交互约定：
  * - 绑定模式 radio 切换「油墨配对（1↔2）」/「出货直绑（1↔4）」，切换即清空重扫
+ * - 有表格时第 ① 步自动带出队头码，扫到第 ② 步码（非纯数字）直接按第 ② 步处理；
+ *   第 ② 步扫到纯数字码必是误扫 PVD（PVD 是唯一纯数字码型），拒绝并提示
  * - 扫码枪/摄像头扫码按当前步骤（step）填入对应输入框；两码齐自动保存并进入下一对/件
  * - 手动输入可点「保存配对/保存直绑」；「清空重扫」重置两框
  * - 文档为「选择或输入名称」：已存在则归属，新名称自动创建（输入即建，无需先管理文档）
@@ -137,6 +175,9 @@ import DemoBlock from '@/components/DemoBlock';
 import ScanDialog from '@/components/ScanDialog';
 // 数字码校验：绑定页与溯源查询页共用的唯一判定（src/common/qc-code-rules.js）
 import { isDigitCode } from '@/common/qc-code-rules';
+// Excel 解析管线（与生成页/绑定页共用的唯一实现，防止解析规则漂移）：
+// PairBind 只借用其读表与列识别结果，在原始 rows 上自识别 PVD 纯数字列
+import { parseQcExcel } from '@/common/qc-excel';
 // 扫码枪（USB/蓝牙 HID 键盘模式）全局输入监听，与绑定页共用同一实现
 import { createScannerGun } from '@/common/scanner-gun';
 import {
@@ -148,6 +189,10 @@ import {
 const PAGE_SIZE = 100;
 const INK_WINDOW_MS = 4 * 60 * 60 * 1000; // 油墨时效窗口：4 小时
 const INK_LS_KEY = 'qc-ink-changed-at'; // 上次更换油墨时间戳（localStorage，单机计时）
+// 实时监听轮询间隔（ms）：stat 只探测 mtime，变化才重读全文件（与扫码绑定页同节奏）
+const POLL_INTERVAL = 3000;
+// 码对页数据源路径记忆键（与扫码绑定页 qc-bind-source-path 分开，两页可绑不同文件）
+const PVD_SOURCE_PATH_KEY = 'qc-pair-source-path';
 
 export default {
   components: { DemoPage, DemoBlock, ScanDialog },
@@ -170,7 +215,18 @@ export default {
       exporting: false,
       inkChangedAt: 0, // 上次更换油墨时间戳（ms）；0=未确认过
       inkNow: Date.now(), // 当前时间（定时刷新，驱动时效状态条与剩余时间）
-      lastMsg: { type: '', text: '' } // 最近一次配对/直绑反馈（成功/警告）
+      lastMsg: { type: '', text: '' }, // 最近一次配对/直绑反馈（成功/警告）
+
+      /* ---- 产品PVD码表格数据源（按顺序下延） ---- */
+      sourcePath: '', // 当前数据源文件绝对路径（桌面版实时读取模式）
+      sourceName: '', // 数据源展示名（文件名，浏览器上传模式也用于展示）
+      lastMtime: 0, // 上次成功读取的 mtimeMs（轮询对比，未变不重读）
+      reading: false, // 读取/解析进行中（防重入）
+      liveOn: true, // 实时监听开关
+      sourceErr: '', // 文件访问错误（被移动/删除等），空串正常
+      pvdErr: '', // 表格解析/PVD列识别错误，空串正常
+      pvdCodes: [], // 表格按行顺序提取的 PVD 码队列 [{ code, pos }]（pos=行序，展示用）
+      lastRefreshAt: '' // 上次成功刷新时间（提示用）
     };
   },
   computed: {
@@ -204,6 +260,60 @@ export default {
     pagedShipPairs () {
       const start = (this.shipPage - 1) * PAGE_SIZE;
       return this.filteredShipPairs.slice(start, start + PAGE_SIZE);
+    },
+    /** 桌面版实时读取能力（浏览器 dev 模式无 electronAPI，降级为上传快照） */
+    hasExcelApi () {
+      return !!(window.electronAPI && window.electronAPI.pickExcelFile &&
+        window.electronAPI.readExcelFile && window.electronAPI.statExcelFile);
+    },
+    /**
+     * 当前模式已绑定的 PVD 码集合（O(1) 查表）：配对模式看 pair-bindings、
+     * 直绑模式看 ship-pairs——两条链路独立，「已绑」判定互不影响，
+     * 同一表格可先做完配对再切直绑从头再走一遍
+     */
+    boundDigitSet () {
+      const set = {};
+      const list = this.bindMode === 'pair' ? this.pairs : this.shipPairs;
+      for (let i = 0; i < list.length; i++) {
+        const d = String((list[i] && list[i].digitCode) || '').trim();
+        if (d) set[d] = true;
+      }
+      return set;
+    },
+    /**
+     * 顺序队头：表格行序中第一个未绑定的 PVD 码（保存成功自动下延到此，
+     * 删除绑定后该码自动回到队头，无需额外进度存储——「已绑」实时查本机库）。
+     * 返回 { code, pos }，pos 为表格行序（0 起，展示 # 序号）
+     */
+    nextPvdRow () {
+      if (!this.pvdCodes.length) return null;
+      const bound = this.boundDigitSet;
+      for (let i = 0; i < this.pvdCodes.length; i++) {
+        const item = this.pvdCodes[i];
+        if (!bound[item.code]) return item;
+      }
+      return null; // 全部绑完：队头为空，界面提示可换表/清空
+    },
+    /** 表格队列进度文案（已绑 / 总数，当前模式的绑定数） */
+    pvdProgress () {
+      if (!this.pvdCodes.length) return '';
+      let done = 0;
+      const bound = this.boundDigitSet;
+      for (let i = 0; i < this.pvdCodes.length; i++) {
+        if (bound[this.pvdCodes[i].code]) done++;
+      }
+      return done + ' / ' + this.pvdCodes.length;
+    }
+  },
+  watch: {
+    /** 实时监听开关：关闭暂停轮询；重新打开立即探测一次（尽快感知暂停期间的积压变更） */
+    liveOn (on) {
+      if (on && this.sourcePath && this.hasExcelApi) {
+        this.startPolling();
+        this.pollTick();
+      } else if (!on) {
+        this.stopPolling();
+      }
     }
   },
   async created () {
@@ -214,6 +324,8 @@ export default {
     }
     this.inkNow = Date.now();
     await this.refreshAll();
+    // 恢复上次使用的 PVD 表格（重进页面自动回到实时读取状态）
+    this.restoreSource();
   },
   mounted () {
     // 扫码枪全局监听（键盘 HID 模式）：页面任意位置扫码即填，不依赖输入框聚焦
@@ -230,6 +342,7 @@ export default {
     }
     clearInterval(this._inkTimer);
     this._inkTimer = null;
+    this.stopPolling(); // 路由切走清理轮询定时器，避免后台空转
   },
   methods: {
     indexAt (i) {
@@ -269,6 +382,187 @@ export default {
       const max = Math.max(1, Math.ceil(this.filteredShipPairs.length / PAGE_SIZE));
       if (this.shipPage > max) this.shipPage = max;
     },
+    /* ==================== 产品PVD码表格数据源（实时读取） ==================== */
+
+    /** 选择 PVD 表格文件（系统对话框）：记住路径并立即读取，随后进入实时监听 */
+    async pickFile () {
+      let r = null;
+      try {
+        r = await window.electronAPI.pickExcelFile();
+      } catch (e) {
+        r = { ok: false, error: '打开文件选择框失败：' + (e && e.message) };
+      }
+      if (!r || !r.ok) {
+        if (r && r.canceled) return; // 用户取消属正常操作，不打扰
+        this.$message.error((r && r.error) || '选择文件失败');
+        return;
+      }
+      this.setSource(r.path);
+    },
+    /** 设定数据源：更新记忆并强制重读，随后进入实时监听 */
+    setSource (path) {
+      this.sourcePath = path;
+      this.sourceName = this.baseName(path);
+      this.lastMtime = 0; // 归零强制下一次读取（换文件后旧 mtime 无意义）
+      this.sourceErr = '';
+      try {
+        localStorage.setItem(PVD_SOURCE_PATH_KEY, path);
+      } catch (e) { /* 存储不可用：仅本次会话记忆路径，不影响功能 */ }
+      this.reloadSource(true);
+      this.startPolling();
+    },
+    /** 恢复上次使用的 PVD 表格（重进页面自动回到实时读取状态） */
+    restoreSource () {
+      if (!this.hasExcelApi) return;
+      let path = '';
+      try {
+        path = localStorage.getItem(PVD_SOURCE_PATH_KEY) || '';
+      } catch (e) {
+        path = '';
+      }
+      if (path) this.setSource(path);
+    },
+    /**
+     * 读取数据源文件并解析（manual 为 true 表示用户手动刷新，失败需给出提示）。
+     * 设备写入瞬间独占锁定导致的读取失败属暂态：静默等下一轮轮询重试，
+     * 不清空已提取的 PVD 队列打断正在进行的绑定。
+     */
+    async reloadSource (manual) {
+      if (!this.sourcePath || this.reading) return;
+      this.reading = true;
+      try {
+        const r = await window.electronAPI.readExcelFile(this.sourcePath);
+        if (!r || !r.ok) {
+          if (manual) this.$message.warning((r && r.error) || '读取失败，请稍后重试');
+          return; // lastMtime 不更新 → 下一轮轮询自动重试
+        }
+        this.lastMtime = r.mtimeMs;
+        this.applyPvdTable(r.data, this.sourceName);
+      } catch (e) {
+        if (manual) this.$message.warning('读取失败：' + (e && e.message));
+      } finally {
+        this.reading = false;
+      }
+    },
+    /** 轮询探测：mtime 变化才重读全文件（避免每 3 秒全量 IPC 传输） */
+    async pollTick () {
+      if (!this.sourcePath || !this.liveOn || this.reading) return;
+      let st = null;
+      try {
+        st = await window.electronAPI.statExcelFile(this.sourcePath);
+      } catch (e) {
+        st = null;
+      }
+      if (!st || !st.ok) {
+        // stat 失败说明文件已被移动/删除：暂停监听并提示（已读队列保留，可重选文件恢复）
+        this.stopPolling();
+        this.sourceErr = (st && st.error) || '无法访问数据源文件，实时监听已暂停';
+        return;
+      }
+      this.sourceErr = '';
+      if (st.mtimeMs !== this.lastMtime) this.reloadSource(false);
+    },
+    startPolling () {
+      this.stopPolling();
+      // 定时器句柄不进 data：无需响应式，避免 Vue 递归 observe 开销
+      this._pollTimer = setInterval(this.pollTick, POLL_INTERVAL);
+    },
+    stopPolling () {
+      if (this._pollTimer) {
+        clearInterval(this._pollTimer);
+        this._pollTimer = null;
+      }
+    },
+    /** 浏览器降级：上传文件读为二进制后走同一解析管线（一次性快照，不实时） */
+    onFileChange (file) {
+      const raw = file && file.raw;
+      if (!raw) return;
+      const reader = new FileReader();
+      reader.onload = e => {
+        this.sourceName = raw.name;
+        this.applyPvdTable(new Uint8Array(e.target.result), raw.name);
+      };
+      reader.readAsArrayBuffer(raw);
+    },
+    /**
+     * 解析表格并提取 PVD 码队列（按行顺序）。借用 parseQcExcel 的读表与列识别，
+     * 在原始 rows 上自识别「纯数字码列」：统计每列命中 isDigitCode 的非空单元格数，
+     * 取最多的一列——并列时比该列命中单元格的数字总长（序号列 1~4 位递增短号、
+     * PVD 码 ≥4 位长号，长度区分可靠）。识别不到时提示但不报错（可手动扫码绑定）。
+     */
+    applyPvdTable (u8, name) {
+      let parsed = null;
+      try {
+        parsed = parseQcExcel(u8, name);
+      } catch (e) {
+        this.pvdErr = '解析失败：' + ((e && e.message) || '文件格式不支持');
+        this.lastMtime = 0; // 内容不完整（设备写一半）：归零让下一轮轮询强制重读
+        return;
+      }
+      const rows = parsed.rows || [];
+      const maxCol = rows.reduce((m, r) => Math.max(m, r.length), 0);
+      let bestCol = -1;
+      let bestCount = 0;
+      let bestLen = 0;
+      for (let c = 0; c < maxCol; c++) {
+        let count = 0;
+        let lenSum = 0;
+        for (let r = 0; r < rows.length; r++) {
+          const v = rows[r][c];
+          if (v === null || v === undefined || String(v).trim() === '') continue;
+          const s = String(v).trim();
+          if (isDigitCode(s)) {
+            count++;
+            lenSum += s.length;
+          }
+        }
+        // 命中更多者优先；并列时数字总长更长者为 PVD 列（序号列短、PVD 码长）
+        if (count > bestCount || (count === bestCount && count > 0 && lenSum > bestLen)) {
+          bestCount = count;
+          bestCol = c;
+          bestLen = lenSum;
+        }
+      }
+      if (bestCol < 0 || bestCount === 0) {
+        this.pvdCodes = [];
+        this.pvdErr = '表格中未识别到产品PVD码列（纯数字 ≥4 位），请核对文件内容';
+        return;
+      }
+      const queue = [];
+      for (let r = 0; r < rows.length; r++) {
+        const v = rows[r][bestCol];
+        if (v === null || v === undefined) continue;
+        const s = String(v).trim();
+        if (isDigitCode(s)) queue.push({ code: s, pos: queue.length });
+      }
+      if (!queue.length) {
+        this.pvdCodes = [];
+        this.pvdErr = '表格中未识别到产品PVD码列（纯数字 ≥4 位），请核对文件内容';
+        return;
+      }
+      this.pvdErr = '';
+      this.pvdCodes = queue;
+      this.lastRefreshAt = this.nowStr();
+    },
+    /** 路径取文件名（Windows 与 POSIX 分隔符都兼容） */
+    baseName (path) {
+      const parts = String(path || '').split(/[\\/]/);
+      return parts[parts.length - 1] || path;
+    },
+    /** 清除数据源：停轮询、清队列与记忆（回到纯手动模式，localStorage 记忆一并删除） */
+    clearSource () {
+      this.stopPolling();
+      this.sourcePath = '';
+      this.sourceName = '';
+      this.lastMtime = 0;
+      this.sourceErr = '';
+      this.pvdErr = '';
+      this.pvdCodes = [];
+      try {
+        localStorage.removeItem(PVD_SOURCE_PATH_KEY);
+      } catch (e) { /* 存储不可用：仅本次会话生效 */ }
+    },
+
     /* ---------- 绑定模式与油墨时效 ---------- */
     /** 切换绑定模式：清空重扫，避免上一模式的半输入码串到新流程 */
     onModeChange () {
@@ -300,14 +594,43 @@ export default {
       this.fillByStep(code);
     },
     /**
-     * 按当前步骤填码：digit 步只收纯数字（扫到非数字说明扫错对象）；
-     * label 步按模式收油墨追溯码/出货码，两码齐即自动保存（扫码连扫节奏无需再点按钮）；
+     * 按当前步骤填码：
+     * - 无表格（手动模式）：digit 步只收纯数字，label 步按模式收第 ② 步码，两码齐自动保存
+     * - 有表格（顺序下延模式）：第 ① 步由队头自动带出，digit 步扫到的码分三种情况——
+     *   ① 非纯数字：必是第 ② 步码（PVD 是唯一纯数字码型），直接按第 ② 步处理（连扫免按键）；
+     *   ② 纯数字且等于队头码：视为重新确认第 ① 步（正常不出现，容错处理）；
+     *   ③ 纯数字但非队头码：若在队列中且未绑定则临时允许（跳序绑定），不在队列中则拒绝
+     *     （非本表格的码，防扫错对象）；拒绝时保持队头不动。
      * pair 模式下油墨时效过期（或未确认）时第 ② 步录入一律拒绝
      */
     fillByStep (raw) {
       const code = String(raw || '').trim();
       if (!code) return;
       if (this.step === 'digit') {
+        // 有表格：队头已带出，扫到的码按类型分流（详见方法注释）
+        if (this.nextPvdRow) {
+          // 非纯数字 → 直接按第 ② 步处理（连扫第 ① 步位置也能继续，容错节奏）
+          if (!isDigitCode(code)) {
+            this.digitInput = this.nextPvdRow.code;
+            return this.fillLabelStep(code);
+          }
+          if (code === this.nextPvdRow.code) {
+            this.digitInput = code;
+            this.step = 'label';
+            return this.say('ok', '产品PVD码已确认：' + code + '，请扫' +
+              (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+          }
+          // 跳序：扫的是队列里后面未绑定的码，允许临时绑定（队列进度由「已绑」实时判定）
+          const inQueue = this.pvdCodes.some(p => p.code === code) && !this.boundDigitSet[code];
+          if (inQueue) {
+            this.digitInput = code;
+            this.step = 'label';
+            return this.say('warn', '已跳序录入（不在队头）：' + code + '，请扫' +
+              (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+          }
+          return this.say('warn', '该码不在表格队列或已绑定，队头码为 ' + this.nextPvdRow.code + '，已忽略：' + code);
+        }
+        // 无表格：原手动流程
         if (!isDigitCode(code)) {
           return this.say('warn', '第 ① 步应扫产品PVD码（纯数字），已忽略：' + code);
         }
@@ -317,11 +640,25 @@ export default {
           (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
         return;
       }
+      this.fillLabelStep(code);
+    },
+    /**
+     * 第 ② 步统一入口（digit 步扫码与 label 步扫码共用）：
+     * 收油墨追溯码/出货码，两码齐即自动保存（扫码连扫节奏无需再点按钮）；
+     * 扫到纯数字码必是误扫 PVD（PVD 是唯一纯数字码型），拒绝并提示
+     */
+    fillLabelStep (raw) {
+      const code = String(raw || '').trim();
+      if (!code) return;
       if (this.bindMode === 'pair' && this.inkExpired) {
         return this.say('warn', '油墨已超过 4 小时（或未确认），请更换油墨并点击「已更换油墨」后继续绑定');
       }
       if (this.bindMode === 'ship' && code.indexOf('\n') >= 0) {
         return this.say('warn', '出货码应为单行码，请核对后重扫');
+      }
+      if (isDigitCode(code)) {
+        return this.say('warn', '第 ② 步应扫' +
+          (this.bindMode === 'pair' ? '油墨追溯码' : '出货码') + '，扫到的是纯数字码（疑似产品PVD码），已忽略：' + code);
       }
       if (code === this.digitInput.trim()) {
         return this.say('warn', (this.bindMode === 'pair' ? '油墨追溯码' : '出货码') +
@@ -343,8 +680,11 @@ export default {
       this.say('', '');
     },
     async savePair () {
-      const digit = this.digitInput.trim();
+      let digit = this.digitInput.trim();
       const label = this.labelInput.trim();
+      // 表格模式：第 ① 步未录入（只读展示未经过扫码确认）时自动取队头码，
+      // 手动输入第 ② 步码后直接回车/点保存也能按顺序完成绑定
+      if (!digit && this.nextPvdRow) digit = this.nextPvdRow.code;
       if (!digit && !label) return;
       if (!digit || !label) {
         return this.say('warn', digit ? '还差油墨追溯码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
@@ -369,13 +709,15 @@ export default {
           docName: doc.docName,
           createdAt: this.nowStr()
         });
+        // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
+        await this.refreshAll();
         this.say('ok', '配对成功：' + digit + ' ↔ ' + label +
-          (doc.docName ? '（' + doc.docName + '）' : '（未分组）'));
+          (doc.docName ? '（' + doc.docName + '）' : '（未分组）') +
+          (this.pvdCodes.length ? '，下一个：' + (this.nextPvdRow ? this.nextPvdRow.code : '队列已全部绑定') : ''));
         // 自动进入下一对：清空两框、回到第 ① 步（扫码连扫节奏）
         this.digitInput = '';
         this.labelInput = '';
         this.step = 'digit';
-        await this.refreshAll();
       } catch (e) {
         this.say('warn', '保存失败：' + e.message);
       } finally {
@@ -384,8 +726,11 @@ export default {
     },
     /* ---------- 出货直绑保存（v8：1码 ↔ 4码 装箱直绑） ---------- */
     async saveDirect () {
-      const digit = this.digitInput.trim();
+      let digit = this.digitInput.trim();
       const ship = this.labelInput.trim();
+      // 表格模式：第 ① 步未录入（只读展示未经过扫码确认）时自动取队头码，
+      // 手动输入第 ② 步码后直接回车/点保存也能按顺序完成绑定
+      if (!digit && this.nextPvdRow) digit = this.nextPvdRow.code;
       if (!digit && !ship) return;
       if (!digit || !ship) {
         return this.say('warn', digit ? '还差出货码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
@@ -410,13 +755,15 @@ export default {
           docName: doc.docName,
           createdAt: this.nowStr()
         });
+        // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
+        await this.refreshAll();
         this.say('ok', '直绑成功：' + digit + ' → ' + ship +
-          (doc.docName ? '（' + doc.docName + '）' : '（未分组）'));
+          (doc.docName ? '（' + doc.docName + '）' : '（未分组）') +
+          (this.pvdCodes.length ? '，下一个：' + (this.nextPvdRow ? this.nextPvdRow.code : '队列已全部绑定') : ''));
         // 自动进入下一件：清空两框、回到第 ① 步
         this.digitInput = '';
         this.labelInput = '';
         this.step = 'digit';
-        await this.refreshAll();
       } catch (e) {
         this.say('warn', '保存失败：' + e.message);
       } finally {
@@ -546,6 +893,52 @@ export default {
   text-align: right;
   font-size: 13px;
   color: #666;
+}
+
+/* 数据源栏：路径等宽字体展示、进度与错误提示紧凑排列 */
+.source-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+
+  .source-upload {
+    display: inline-block;
+  }
+
+  .source-path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-family: Consolas, 'Courier New', monospace;
+    color: #666;
+  }
+
+  .source-progress {
+    flex: none;
+    font-size: 12px;
+    color: #096dd9;
+  }
+
+  .source-err {
+    flex: none;
+    font-size: 12px;
+    color: #cf1322;
+  }
+}
+
+/* 跳序录入提示：队头码与录入码不一致时展示 */
+.off-queue-tip {
+  font-size: 12px;
+  color: #d48806;
+
+  .danger-link {
+    padding: 0;
+  }
 }
 
 .doc-select {
