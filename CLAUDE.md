@@ -147,7 +147,7 @@ if (window.electronAPI && window.electronAPI.printBtxml) {
 - `.btw` 是闭源二进制格式，只能经 BTXML 通道驱动 BarTender，无法前端生成
 - `BarTend.exe` 探测顺序：PATH → 常见安装目录 → 注册表 `HKLM\SOFTWARE\Seagull Scientific\BarTender`
 - 打包路径：`app.isPackaged` 时 static 资源在 `app.asar.unpacked/dist/static`（asarUnpack 解包，外部程序才能读）
-- 授权状态机：首次启动 → trial（3 天）→ expired（需激活码）→ activated；`license.json` 带 HMAC 签名，篡改即判 expired；授权码 = 机器码 + SECRET 的 HMAC（`keygen.js` 生成）
+- 授权状态机：首次启动 → trial（3 天）→ expired（需激活码）→ activated；`license.json` 带 HMAC 签名，篡改即判 expired；永久授权码 = 机器码 + SECRET 的 HMAC；临时授权码 = `T+到期日(YYYYMMDD)` 明文前缀 + 机器码/到期日 HMAC（到期日当天 24:00 失效）；均由 `keygen.js` 生成：无参数 = 永久，`--days N` / `--until YYYYMMDD` = 临时
 - Excel 读取：绑定页实时读取数据源文件（轮询 mtime，变化才重读全文件）；设备写一半导致的解析失败属暂态，保留旧数据等下轮重试
 
 ---

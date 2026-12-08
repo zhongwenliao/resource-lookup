@@ -7,6 +7,13 @@
       <el-button type="text" class="activate-link" @click="openDialog">输入授权码激活</el-button>
     </div>
 
+    <!-- 临时授权提示条:临时授权码激活期间顶部常驻,显示到期日 -->
+    <div v-if="status === 'activated' && state.licenseExpiry" class="trial-bar">
+      <i class="el-icon-time trial-icon"></i>
+      <span>临时授权 · 有效期至 <b>{{ expiryText }}</b>,到期后需重新输入授权码</span>
+      <el-button type="text" class="activate-link" @click="openDialog">更换授权码</el-button>
+    </div>
+
     <!-- 主内容:浏览器模式 / 试用中 / 已激活 才渲染 -->
     <template v-if="status === 'browser' || status === 'trial' || status === 'activated'">
       <slot></slot>
@@ -16,9 +23,10 @@
     <div v-if="status === 'expired'" class="gate-mask">
       <div class="gate-card">
         <div class="gate-icon"><i class="el-icon-lock"></i></div>
-        <h2 class="gate-title">试用期已结束</h2>
+        <h2 class="gate-title">{{ state.tempExpired ? '临时授权已到期' : '试用期已结束' }}</h2>
         <p class="gate-desc">
           <template v-if="state.tampered">检测到授权数据异常(状态文件被修改),请输入授权码重新激活。</template>
+          <template v-else-if="state.tempExpired">临时授权码已于 {{ expiryText }} 到期,请向软件提供方获取新的授权码。</template>
           <template v-else>本软件提供 3 天免费试用,试用期已于 {{ trialEndText }} 到期。<br>请输入授权码解锁完整功能。</template>
         </p>
         <div class="machine-row">
@@ -86,20 +94,37 @@ export default {
       if (!d) return '';
       const pad = n => (n < 10 ? '0' + n : '' + n);
       return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    },
+    /** 临时授权到期日文本(YYYY-MM-DD) */
+    expiryText () {
+      const d = this.state.licenseExpiry;
+      if (!d) return '';
+      const pad = n => (n < 10 ? '0' + n : '' + n);
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
     }
   },
   mounted () {
     if (window.electronAPI && window.electronAPI.getLicenseState) {
-      window.electronAPI.getLicenseState().then(st => {
-        this.state = st || {};
-        this.status = (st && st.status) || 'browser';
-      }).catch(() => { this.status = 'browser'; });
+      this.refreshState();
+      // 定时重查授权状态:临时授权到期后无需重启即自动转为过期锁屏
+      this.timer = setInterval(() => { this.refreshState(); }, 60 * 1000);
     } else {
       // 浏览器模式:无主进程,跳过授权
       this.status = 'browser';
     }
   },
+  beforeDestroy () {
+    if (this.timer) clearInterval(this.timer);
+  },
   methods: {
+    /** 向主进程查询授权状态并刷新界面 */
+    async refreshState () {
+      try {
+        const st = await window.electronAPI.getLicenseState();
+        this.state = st || {};
+        this.status = (st && st.status) || 'browser';
+      } catch (e) { /* 保持原状态,下一轮重试 */ }
+    },
     /** 打开试用期内激活对话框 */
     openDialog () {
       this.activateErr = '';
@@ -137,9 +162,12 @@ export default {
       try {
         const res = await window.electronAPI.activateLicense(code);
         if (res && res.ok) {
-          this.status = 'activated';
+          // 重新查询状态:临时授权码激活后需带回 licenseExpiry 展示到期提示
+          await this.refreshState();
           this.dialogVisible = false;
-          this.$message.success('激活成功,感谢使用!');
+          this.$message.success(this.state.licenseExpiry
+            ? '激活成功!有效期至 ' + this.expiryText
+            : '激活成功,感谢使用!');
         } else {
           this.activateErr = (res && res.error) || '激活失败,请重试';
         }
