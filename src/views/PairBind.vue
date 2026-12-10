@@ -165,7 +165,8 @@
  * 录入（输入框/摄像头禁用、扫码枪/摄像头扫码拒绝），确认后重新计时解锁。
  *
  * 产品PVD码表格读取（按顺序下延）：选择 PVD 表格后按内容识别 PVD 码列（字母/数字
- * 组合，如 HN0116B23H）并按行顺序提取码值队列，第 ① 步自动带出「队列中第一个未绑定」
+ * 组合，不限位数，如 HN0116B23H；OK/NG 判定值与纯数字序号按噪声排除）并按行顺序
+ * 提取码值队列，第 ① 步自动带出「队列中第一个未绑定」
  * 的码（配对模式查 pair-bindings、直绑模式查 ship-pairs，两条链路的「已绑」互不干扰）；保存成功后队列自动下延到
  * 下一个未绑定码，全程只需扫第 ② 步。已绑定码自动跳过，删除绑定后该码回到队头；
  * 桌面版轮询 mtime 实时读取（检测设备持续导出自动刷新），浏览器降级为上传快照。
@@ -210,6 +211,10 @@ const POLL_INTERVAL = 3000;
 // 油墨配对与出货直绑各自选各自的 PVD 表格（产线与装箱用的表不同），互不覆盖；
 // 与扫码绑定页 qc-bind-source-path 也分开
 const PVD_SOURCE_PATH_KEY = 'qc-pair-source-paths';
+
+// PVD 列识别噪声排除：位数放开后 OK/NG 判定值（纯字母）与纯数字序号也会命中
+// isPvdCode，列识别时把它们排除，防止判定/序号列被误认成 PVD 码列
+const isJudgeNoise = s => /^(OK|NG)$/i.test(s) || isDigitCode(s);
 
 export default {
   components: { DemoPage, DemoBlock, ScanDialog },
@@ -539,10 +544,10 @@ export default {
     },
     /**
      * 解析表格并提取 PVD 码队列（按行顺序）。借用 parseQcExcel 的读表与列识别，
-     * 在原始 rows 上自识别「PVD 码列」：统计每列命中 isPvdCode（字母/数字组合 ≥4 位，
-     * 如 HN0116B23H）的非空单元格数，取最多的一列——并列时比该列命中单元格的
-     * 总字符长度（PVD 码长号 vs 序号短号）。中文表头列/规则码列（含符号）不会命中，
-     * 识别不到时提示但不报错（可手动扫码绑定）。
+     * 在原始 rows 上自识别「PVD 码列」：统计每列命中 isPvdCode（字母/数字组合，
+     * 如 HN0116B23H）且非 OK/NG/纯数字序号的非空单元格数，取最多的一列——并列时
+     * 比该列命中单元格的总字符长度（PVD 码长号 vs 序号短号）。中文表头列/规则码列
+     * （含符号）不会命中，识别不到时提示但不报错（可手动扫码绑定）。
      */
     applyPvdTable (u8, name) {
       let parsed = null;
@@ -565,7 +570,9 @@ export default {
           const v = rows[r][c];
           if (v === null || v === undefined || String(v).trim() === '') continue;
           const s = String(v).trim();
-          if (isPvdCode(s)) {
+          // 位数放开后判定值 OK/NG 也是纯字母、序号是纯数字，都会命中 isPvdCode，
+          // 列识别必须排除这两类噪声，否则判定/序号列可能抢走 PVD 列
+          if (isPvdCode(s) && !isJudgeNoise(s)) {
             count++;
             lenSum += s.length;
           }
@@ -579,7 +586,7 @@ export default {
       }
       if (bestCol < 0 || bestCount === 0) {
         this.pvdCodes = [];
-        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合 ≥4 位，如 HN0116B23H），请核对文件内容';
+        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合，可含连字符，如 HN0116B23H），请核对文件内容';
         return;
       }
       const queue = [];
@@ -587,11 +594,11 @@ export default {
         const v = rows[r][bestCol];
         if (v === null || v === undefined) continue;
         const s = String(v).trim();
-        if (isPvdCode(s)) queue.push({ code: s, pos: queue.length });
+        if (isPvdCode(s) && !isJudgeNoise(s)) queue.push({ code: s, pos: queue.length });
       }
       if (!queue.length) {
         this.pvdCodes = [];
-        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合 ≥4 位，如 HN0116B23H），请核对文件内容';
+        this.pvdErr = '表格中未识别到产品PVD码列（字母/数字组合，可含连字符，如 HN0116B23H），请核对文件内容';
         return;
       }
       this.pvdErr = '';
@@ -819,7 +826,7 @@ export default {
         return false;
       }
       if (!isPvdCode(digit) || splitRuleCode(digit)) {
-        this.say('warn', '产品PVD码应为字母/数字组合（≥4 位，如 HN0116B23H）：' + digit);
+        this.say('warn', '产品PVD码应为字母/数字组合（可含连字符，如 HN0116B23H）：' + digit);
         return false;
       }
       if (digit === label) {
@@ -881,7 +888,7 @@ export default {
         return false;
       }
       if (!isPvdCode(digit) || splitRuleCode(digit)) {
-        this.say('warn', '产品PVD码应为字母/数字组合（≥4 位，如 HN0116B23H）：' + digit);
+        this.say('warn', '产品PVD码应为字母/数字组合（可含连字符，如 HN0116B23H）：' + digit);
         return false;
       }
       if (ship.indexOf('\n') >= 0) {
