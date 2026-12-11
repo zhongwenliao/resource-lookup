@@ -1,5 +1,24 @@
 <template>
   <demo-page title="码对绑定" description="产品PVD码（1码）支持从表格文件按行顺序自动带出（绑定成功自动下延到下一个未绑定码），也可扫码/手动输入；再扫油墨追溯码（2码）完成配对，装箱场景切换「出货直绑」直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
+    <!-- 后台同步状态条：绑定数据自动上传局域网服务器（配置地址后启用）；积压/断连醒目提示 -->
+    <div class="sync-bar" :class="{ 'sync-warn': syncPending > 0 || (!syncOk && syncBaseUrl) }">
+      <i :class="syncBaseUrl ? (syncOk ? 'el-icon-upload el-icon-success' : 'el-icon-warning') : 'el-icon-info'"></i>
+      <span v-if="!syncBaseUrl">后台同步未配置（填服务器地址后绑定数据自动集中存储）</span>
+      <span v-else-if="syncOk">已连接同步服务（{{ syncBaseUrl }}），待上传 {{ syncPending }} 条</span>
+      <span v-else>同步服务不可达（{{ syncBaseUrl }}），绑定先存本机、恢复后自动补传；待上传 {{ syncPending }} 条</span>
+      <el-button v-if="syncPending > 0" type="text" size="mini" @click="flushSync">立即上传</el-button>
+      <el-popover trigger="click" width="360">
+        <el-button slot="reference" type="text" size="mini">设置</el-button>
+        <div class="sync-cfg">
+          <p class="sync-cfg-label">同步服务器地址（留空 = 仅本机模式）</p>
+          <el-input v-model="syncBaseUrlInput" size="small" placeholder="如 http://192.168.1.100:8899" clearable />
+          <p class="sync-cfg-label">本机标识</p>
+          <p class="sync-cfg-client">{{ syncClientId || '获取中…' }}</p>
+          <p v-if="syncLastResult" class="sync-cfg-last">{{ syncLastResult }}</p>
+          <el-button type="primary" size="mini" :loading="syncSaving" @click="saveSyncConfig">保存</el-button>
+        </div>
+      </el-popover>
+    </div>
     <!-- 区块 1：扫码配对（1码=产品PVD码，2码=油墨追溯码/4码=出货码，两码齐自动保存） -->
     <demo-block :index="1" title="扫码配对" description="产品PVD码可从表格文件按行顺序自动带出（绑定成功自动下延），也可扫码枪/摄像头扫描或手动输入；再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
       <!-- 产品PVD码表格数据源（按绑定模式各自记忆）：桌面版实时读取（轮询 mtime 自动刷新），
@@ -194,6 +213,8 @@ import { isPvdCode, isDigitCode, splitRuleCode } from '@/common/qc-code-rules';
 // Excel 解析管线（与生成页/绑定页共用的唯一实现，防止解析规则漂移）：
 // PairBind 只借用其读表与列识别结果，在原始 rows 上自识别 PVD 码列
 import { parseQcExcel } from '@/common/qc-excel';
+// 绑定关系后台同步：落库成功后异步投递（断网续传，不阻塞产线操作）
+import { queueBinding, flush as flushQueue, getQueueState } from '@/common/sync-queue';
 // 扫码枪（USB/蓝牙 HID 键盘模式）全局输入监听，与绑定页共用同一实现
 import { createScannerGun } from '@/common/scanner-gun';
 import {
@@ -249,7 +270,16 @@ export default {
       pvdErr: '', // 表格解析/PVD列识别错误，空串正常
       pvdCodes: [], // 表格按行顺序提取的 PVD 码队列 [{ code, pos }]（pos=行序，展示用）
       autoRun: false, // 自动连绑进行中（扫一次油墨码/出货码后整表自动逐条绑定）
-      lastRefreshAt: '' // 上次成功刷新时间（提示用）
+      lastRefreshAt: '', // 上次成功刷新时间（提示用）
+
+      /* ---- 后台同步（绑定关系上传局域网服务器） ---- */
+      syncBaseUrl: '', // 已保存的服务器地址（空串 = 未配置，仅本机模式）
+      syncBaseUrlInput: '', // 设置弹层输入框（保存时才生效）
+      syncClientId: '', // 本机标识（授权机器码，上报来源标注用）
+      syncOk: false, // 服务器连通状态（定时探测）
+      syncPending: 0, // 待上传条数（队列快照）
+      syncLastResult: '', // 最近一次上传结果描述
+      syncSaving: false // 保存配置中（防重复点击）
     };
   },
   computed: {
@@ -365,6 +395,7 @@ export default {
     await this.refreshAll();
     // 恢复上次使用的 PVD 表格（重进页面自动回到实时读取状态）
     this.restoreSource();
+    this.initSync();
   },
   mounted () {
     // 扫码枪全局监听（键盘 HID 模式）：页面任意位置扫码即填，不依赖输入框聚焦
@@ -381,6 +412,8 @@ export default {
     }
     clearInterval(this._inkTimer);
     this._inkTimer = null;
+    clearInterval(this._syncTimer);
+    this._syncTimer = null;
     this.stopPolling(); // 路由切走清理轮询定时器，避免后台空转
     this.autoRun = false; // 组件销毁即中断自动连绑（循环体每轮检查该标志后退出）
   },
@@ -610,6 +643,59 @@ export default {
       const parts = String(path || '').split(/[\\/]/);
       return parts[parts.length - 1] || path;
     },
+
+    /* ---------- 后台同步（绑定关系上传局域网服务器） ---------- */
+    /** 初始化同步状态：读配置 → 启动 20s 连通/队列状态轮询 */
+    initSync () {
+      if (!(window.electronAPI && window.electronAPI.getSyncConfig)) return; // 浏览器模式跳过
+      this.refreshSyncState();
+      this._syncTimer = setInterval(() => { this.refreshSyncState(); }, 20000);
+    },
+    /** 刷新同步状态条：配置、连通性、待上传队列快照 */
+    refreshSyncState () {
+      window.electronAPI.getSyncConfig().then(res => {
+        if (res && res.ok) {
+          this.syncBaseUrl = res.baseUrl || '';
+          this.syncClientId = res.clientId || '';
+          // 输入框仅在为空（首次）时同步已存值，避免覆盖用户正在编辑的内容
+          if (!this.syncBaseUrlInput) this.syncBaseUrlInput = this.syncBaseUrl;
+        }
+      }).catch(() => {});
+      const st = getQueueState();
+      this.syncPending = st.pending;
+      this.syncLastResult = st.lastResult;
+      if (this.syncBaseUrl) {
+        window.electronAPI.getSyncStatus().then(res => {
+          this.syncOk = !!(res && res.ok);
+        }).catch(() => { this.syncOk = false; });
+      } else {
+        this.syncOk = false;
+      }
+    },
+    /** 保存服务器地址：写配置即生效（空串 = 仅本机模式），保存后立即探测 */
+    saveSyncConfig () {
+      if (this.syncSaving) return;
+      this.syncSaving = true;
+      window.electronAPI.setSyncConfig(this.syncBaseUrlInput.trim()).then(res => {
+        this.syncSaving = false;
+        if (res && res.ok) {
+          this.syncBaseUrl = this.syncBaseUrlInput.trim().replace(/\/+$/, '');
+          this.$message.success(this.syncBaseUrl ? '同步服务器已保存' : '已切换为仅本机模式');
+          this.refreshSyncState();
+        } else {
+          this.$message.error((res && res.error) || '保存失败');
+        }
+      }).catch(e => {
+        this.syncSaving = false;
+        this.$message.error('保存失败：' + (e && e.message ? e.message : '未知错误'));
+      });
+    },
+    /** 手动触发立即上传（积压时状态条入口） */
+    flushSync () {
+      flushQueue();
+      setTimeout(() => { this.refreshSyncState(); }, 1500);
+    },
+
     /** 清除数据源：停轮询、清队列与记忆（回到纯手动模式，localStorage 记忆一并删除）；
      * 连绑循环检测到队列清空会自动退出；记忆按绑定模式分别删除 */
     clearSource () {
@@ -850,6 +936,8 @@ export default {
         });
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
+        // 本机落库成功：投递后台同步（异步不阻塞，失败自动重试）
+        queueBinding('pair-save', { digitCode: digit, labelCode: label, docId: doc.docId, docName: doc.docName });
         // 油墨码保留（同一油墨连续配对多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
         this.step = 'digit';
@@ -912,6 +1000,8 @@ export default {
         });
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
+        // 本机落库成功：投递后台同步（异步不阻塞，失败自动重试）
+        queueBinding('ship-save', { digitCode: digit, shipmentCode: ship, docId: doc.docId, docName: doc.docName });
         // 出货码保留（同一箱连续装多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
         this.step = 'digit';
@@ -944,13 +1034,19 @@ export default {
       if (exist) return { docId: exist.id, docName: exist.name };
       const docId = await saveDoc({ name: name, createdAt: this.nowStr() });
       await this.refreshAll();
+      // 新文档同步后台（仅创建时投递；归属已有文档无需上报）
+      queueBinding('doc-create', { docId: String(docId), name: name });
       return { docId: docId, docName: name };
     },
     /* ---------- 绑定清单 ---------- */
     removePair (row) {
       this.$confirm('删除配对：' + row.digitCode + ' ↔ ' + row.labelCode + '？', '解绑', { type: 'warning' })
         .then(() => deletePairBinding(row.id))
-        .then(() => this.refreshAll())
+        .then(() => {
+          // 删除同步后台（按 digitCode 业务键软删；重绑覆盖场景由 pair-save 全量覆盖）
+          queueBinding('pair-delete', { digitCode: row.digitCode });
+          return this.refreshAll();
+        })
         .then(() => this.$message.success('已删除'))
         .catch(e => {
           if (e && e.message) this.$message.error(e.message);
@@ -959,7 +1055,11 @@ export default {
     removeShipPair (row) {
       this.$confirm('删除直绑：' + row.digitCode + ' → ' + row.shipmentCode + '？', '解绑', { type: 'warning' })
         .then(() => deleteShipPairBinding(row.id))
-        .then(() => this.refreshAll())
+        .then(() => {
+          // 删除同步后台（按 digitCode 业务键软删）
+          queueBinding('ship-delete', { digitCode: row.digitCode });
+          return this.refreshAll();
+        })
         .then(() => this.$message.success('已删除'))
         .catch(e => {
           if (e && e.message) this.$message.error(e.message);
@@ -1056,6 +1156,49 @@ export default {
   text-align: right;
   font-size: 13px;
   color: #666;
+}
+
+/* 后台同步状态条：正常浅蓝、积压/断连浅黄提醒 */
+.sync-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #4a6b8a;
+  background: #f0f7ff;
+  border: 1px solid #d4e6f7;
+  border-radius: 4px;
+
+  &.sync-warn {
+    color: #8c6d1f;
+    background: #fdf6ec;
+    border-color: #f5dab1;
+  }
+}
+
+.sync-cfg {
+  .sync-cfg-label {
+    margin: 8px 0 4px;
+    font-size: 12px;
+    color: #909399;
+  }
+
+  .sync-cfg-client {
+    margin: 0 0 8px;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    color: #409eff;
+    user-select: all;
+  }
+
+  .sync-cfg-last {
+    margin: 0 0 8px;
+    font-size: 12px;
+    color: #c0c4cc;
+  }
 }
 
 /* 数据源栏：路径等宽字体展示、进度与错误提示紧凑排列 */

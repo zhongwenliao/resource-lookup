@@ -1,0 +1,16 @@
+{
+  "name": "huayuanxiang-trace-server",
+  "version": "1.0.0",
+  "description": "华源湘条码追溯系统：绑定关系局域网集中存储服务（Node + SQLite）",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0"
+  },
+  "engines": {
+    "node": ">= 16.0.0"
+  }
+}

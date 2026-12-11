@@ -52,11 +52,14 @@
 
 ```
 electron/            主进程（CommonJS require）
-  main.js            窗口创建、IPC handler（btw:/excel:/license:）、BarTender 探测与调起
+  main.js            窗口创建、IPC handler（btw:/excel:/license:/sync:）、BarTender 探测与调起
   preload.js         contextBridge 白名单（window.electronAPI）
   license.js         授权状态机（试用期 3 天 + 激活码，HMAC 防篡改）
   license-core.js    机器码 / 签名核心（SECRET 修改会使已发授权码全部失效）
+  sync.js            绑定关系同步通道（sync:* IPC → 局域网 server/ 服务，地址存 sync-server.json）
   keygen.js          注册机（供方使用，不随包分发：files 已排除）
+server/              绑定关系同步服务（部署在公司服务器，独立于桌面应用）
+  server.js          零路由 Node http + better-sqlite3 单文件库（/api/ping、/api/sync、补查三接口）
 src/                 渲染进程（ES Module import）
   views/             页面级组件：QcLabel / CodeBind / PairBind / QrLookup
   components/        通用组件：DemoPage / DemoBlock / LicenseGate / ScanDialog（摄像头扫码）
@@ -89,7 +92,7 @@ openspec/            spec-driven 变更流程（changes/ 进行中，specs/ 归�
   1. `electron/main.js`：`ipcMain.handle('域:动作', handler)`
   2. `electron/preload.js`：`contextBridge.exposeInMainWorld` 暴露方法
   3. 渲染进程调用
-- IPC 通道命名：`域:动作`，现有通道：`btw:list-templates`、`btw:print-btxml`、`excel:pick-file`、`excel:stat-file`、`excel:read-file`、`excel:export-file`、`license:get-state`、`license:activate`
+- IPC 通道命名：`域:动作`，现有通道：`btw:list-templates`、`btw:print-btxml`、`excel:pick-file`、`excel:stat-file`、`excel:read-file`、`excel:export-file`、`license:get-state`、`license:activate`、`sync:post`、`sync:query`、`sync:status`、`sync:get-config`、`sync:set-config`
 - 主进程 handler 统一返回 `{ ok: boolean, error?: string }`，**不向渲染层抛异常**
 - 付费/授权相关能力（如打印），**主进程侧必须二次校验授权状态**（纵深防御，参考 `btw:print-btxml` 的实现）
 
@@ -109,6 +112,7 @@ if (window.electronAPI && window.electronAPI.printBtxml) {
 
 - `qc-code-rules.js`：编码规则单一事实来源——编码规则码映射表与拼码/拆段（`splitRuleCode`）、数字码判定（`isDigitCode`）；生成端与解析端共用，新增颜色/阶段/组件词条只改这一处
 - `qc-excel.js`：Excel 解析管线（判定列识别 → 时间/序号/测量/设备列识别 → 行转记录），生成页与绑定页共用；**无 OK/NG 判定列时降级导入**（`buildRecordsNoJudge`：有内容的行全部视为 OK，`noJudge: true` 标记）
+- `sync-queue.js`：绑定关系后台同步队列（PairBind/CodeBind 落库成功后 `queueBinding` 投递）——localStorage 持久化（断电不丢）、批量上报、指数退避重试、断网不阻断产线；浏览器 dev 模式判空降级为空转
 - `qc-db.js`：IndexedDB 轻封装（库名 `qc-label-db`，**当前 DB_VERSION 9**），所有接口返回 Promise，失败由调用方降级提示、不阻断主流程。仓库：
   - `batch-meta` / `batch-records` / `rule-codes`（v5 批次拆仓 + 规则码倒排索引）
   - `code-bindings`（扫码绑定记录快照，v4 起按 sourceKey 检索）
@@ -120,8 +124,8 @@ if (window.electronAPI && window.electronAPI.printBtxml) {
 ### 4.4 本机持久化键
 
 - IndexedDB（`qc-label-db`）：批次、绑定、码对、出货直绑（见上）
-- localStorage：`qc-lookup-history`（查询历史）、`qc-ink-changed-at`（油墨更换时间戳）、`qc-bind-source-path`（数据源路径记忆）、`qc-bind-machine-map`（设备标识记忆）
-- 授权状态：主进程 `{userData}/license.json`（productName 命名目录，两软件天然隔离）
+- localStorage：`qc-lookup-history`（查询历史）、`qc-ink-changed-at`（油墨更换时间戳）、`qc-bind-source-path`（数据源路径记忆）、`qc-bind-machine-map`（设备标识记忆）、`qc-sync-queue`（绑定关系待上传队列，server 同步）
+- 授权状态：主进程 `{userData}/license.json`（productName 命名目录，两软件天然隔离）；同步服务地址：主进程 `{userData}/sync-server.json`（空 = 仅本机模式）
 
 ---
 

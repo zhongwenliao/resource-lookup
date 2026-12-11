@@ -151,6 +151,8 @@ import ScanDialog from '@/components/ScanDialog';
 import { createScannerGun } from '@/common/scanner-gun';
 // Excel 解析一站式管线（与生成页共享的唯一实现，防止两页解析结果漂移）
 import { parseQcExcel } from '@/common/qc-excel';
+// 绑定关系后台同步：落库成功后异步投递（断网续传，不阻塞产线操作）
+import { queueBinding } from '@/common/sync-queue';
 import { pad2 } from '@/common/qc-code-rules';
 import {
   saveBinding, findBindingByCode, findBindingsBySource, listBindings, deleteBinding
@@ -565,6 +567,12 @@ export default {
           machine: target.record.machine || this.machineLabel.trim(),
           boundAt: this.nowStr()
         });
+        // 本机落库成功：投递后台同步（record 全量快照，服务器端存 JSON）
+        queueBinding('binding-save', {
+          code: c,
+          recordJson: JSON.stringify(target.record),
+          sourceName: this.sourceName
+        });
         this.$message.success('已绑定 ' + this.codePreview(c) + ' → #' + (target.index + 1));
         // 串行链上等刷新完成，下一码计算 nextBindRow 时看到的才是最新绑定状态
         await this.refreshBindings();
@@ -579,6 +587,8 @@ export default {
       if (!binding) return;
       try {
         await deleteBinding(binding.id);
+        // 删除同步后台（按 code 业务键软删）
+        queueBinding('binding-delete', { code: binding.code });
         this.$message.success('已解绑 ' + this.codePreview(binding.code));
         this.refreshBindings();
         this.revealRow(binding.recordKey); // 跳到被解绑行所在页，方便立即重扫

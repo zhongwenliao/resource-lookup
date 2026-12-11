@@ -14,5 +14,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   exportExcelFile: (defaultName, data) => ipcRenderer.invoke('excel:export-file', defaultName, data),
   // 授权:查询试用期/激活状态;输入授权码激活(与机器码绑定)
   getLicenseState: () => ipcRenderer.invoke('license:get-state'),
-  activateLicense: (code) => ipcRenderer.invoke('license:activate', code)
+  activateLicense: (code) => ipcRenderer.invoke('license:activate', code),
+  // 绑定关系同步:连通探测/批量上报/补查/服务器地址配置(未配置时主进程返回 ok:false 降级)
+  getSyncStatus: () => ipcRenderer.invoke('sync:status'),
+  postSync: (events) => ipcRenderer.invoke('sync:post', events),
+  querySync: (kind, code) => ipcRenderer.invoke('sync:query', kind, code),
+  getSyncConfig: () => ipcRenderer.invoke('sync:get-config'),
+  setSyncConfig: (baseUrl) => ipcRenderer.invoke('sync:set-config', baseUrl)
 });

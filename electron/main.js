@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const { execSync, spawn } = require('child_process');
 const license = require('./license');
+const sync = require('./sync');
 
 // 随应用打包的 static 目录：.btw 模板经 asarUnpack 解包到 app.asar.unpacked，
 // BarTender 等外部程序才能按绝对路径读取（asar 归档内的文件外部程序不可见）
@@ -175,7 +176,11 @@ function createWindow () {
   win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 }
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  // 同步服务通道：注册 sync:* IPC（渲染层经此与局域网后台库收发绑定关系）
+  sync.register();
+  createWindow();
+});
 
 app.on('window-all-closed', () => {
   app.quit();

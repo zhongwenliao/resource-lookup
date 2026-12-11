@@ -19,6 +19,7 @@
       <div class="mode-bar">
         <el-tag :type="modeTagType" size="small">{{ modeLabel }}</el-tag>
         <span v-if="result.cached" class="cache-flag">来自本机缓存</span>
+        <span v-if="result.data && result.data.fromServer" class="server-flag">来自后台（其他机器绑定）</span>
         <span v-if="result.mode === 'rule' && result.data.prefixAmbiguous" class="guess-flag">项目/组件为推断结果</span>
       </div>
       <pre class="raw-code">{{ inputText }}</pre>
@@ -476,6 +477,17 @@ export default {
           return;
         }
       }
+      // 本机全部未命中：后台补查（局域网同步库，其他机器绑定的码）。
+      // 后台不可达（未配置/超时/断网）静默降级，流程与仅本机模式完全一致
+      const serverHit = await this.queryServer(text, seq);
+      if (seq !== this._querySeq) return;
+      if (serverHit) {
+        this.customComponent = '';
+        this.relatedHits = null;
+        this.result = { mode: 'pair', data: serverHit.data, cached: false };
+        this.upsertHistory(text, 'pair', serverHit.data);
+        return;
+      }
       // 最后回退内容模式解析（text/rule）：关联库全部未命中时才走到这里
       const parsed = parseQrContent(text);
       if (parsed.mode === 'unknown') {
@@ -505,6 +517,85 @@ export default {
         return;
       }
       this.doQuery(); // 缓存不可用 → 回退重新解析
+    },
+
+    /**
+     * 后台补查（本机各仓未命中后）：局域网同步库里查该码的绑定关系。
+     * 依次查码对（双向）→ 出货直绑 → 出货码展开；任一命中即组装为与
+     * 本机 pair/shipbox 同构的数据结构（fromServer 标记驱动「后台」徽标），
+     * 失败/未命中返回 null（调用方继续走明文/规则码回退，不报错不弹窗）。
+     * 后台数据只读展示不写回本机库——跨机数据是别人的绑定现场，回写引入同步环。
+     */
+    async queryServer (text, seq) {
+      if (!(window.electronAPI && window.electronAPI.querySync)) return null; // 浏览器模式
+      try {
+        // ① 码对双向（PVD 码 / 油墨码）
+        const r1 = await window.electronAPI.querySync('pair', text);
+        if (r1 && r1.ok && r1.data && r1.data.pair) {
+          const p = r1.data.pair;
+          const data = {
+            pair: {
+              digitCode: p.digitCode,
+              labelCode: p.labelCode,
+              docId: null,
+              docName: p.docName || '',
+              createdAt: p.createdAt || ''
+            },
+            role: r1.data.role || 'digit',
+            labelPairs: null,
+            shipBox: null,
+            fromServer: true
+          };
+          // 码对命中后顺带补查所在出货箱（与本机命中结果的展示结构对齐）
+          try {
+            const r2 = await window.electronAPI.querySync('ship', p.digitCode);
+            if (r2 && r2.ok && r2.data && r2.data.shipBox) {
+              data.shipBox = { shipmentCode: r2.data.shipBox.shipmentCode, createdAt: r2.data.shipBox.createdAt };
+            }
+          } catch (e) { /* 补查失败不影响主结果 */ }
+          return { data: data };
+        }
+        // ② 出货码展开（扫 4 码查箱内全部产品）
+        const r3 = await window.electronAPI.querySync('ship-expand', text);
+        if (r3 && r3.ok && r3.data && r3.data.items && r3.data.items.length) {
+          const pairMap = {};
+          r3.data.items.forEach(it => {
+            if (it.pair) pairMap[it.digitCode] = it.pair;
+          });
+          const data = {
+            shipmentCode: r3.data.shipmentCode,
+            firstBoundAt: r3.data.items[0].boundAt || '',
+            items: r3.data.items.map(it => ({
+              digitCode: it.digitCode,
+              shipmentCode: it.shipmentCode,
+              docName: (it.pair && it.pair.docName) || '',
+              createdAt: it.boundAt || '',
+              pair: it.pair
+                ? { labelCode: it.pair.labelCode, docName: it.pair.docName || '' }
+                : null
+            })),
+            pairMap: pairMap,
+            fromServer: true
+          };
+          return { data: data };
+        }
+        // ③ 单 PVD 所在箱（PVD 码查出货直绑）
+        const r4 = await window.electronAPI.querySync('ship', text);
+        if (r4 && r4.ok && r4.data && r4.data.shipBox) {
+          const box = r4.data.shipBox;
+          const data = {
+            pair: null,
+            role: 'digit',
+            labelPairs: null,
+            shipBox: { shipmentCode: box.shipmentCode, createdAt: box.createdAt || '' },
+            fromServer: true
+          };
+          return { data: data };
+        }
+      } catch (e) {
+        return null; // 后台不可达：静默降级为仅本机模式
+      }
+      return null;
     },
 
     /**
@@ -671,6 +762,13 @@ export default {
   margin-left: 10px;
   font-size: 12px;
   color: #1a7f37;
+}
+
+// 后台补查命中徽标：与缓存标记同位置，紫色区分「非本机数据」
+.server-flag {
+  margin-left: 10px;
+  font-size: 12px;
+  color: #6f42c1;
 }
 
 .guess-flag {
