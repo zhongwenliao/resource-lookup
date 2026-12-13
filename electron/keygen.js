@@ -41,11 +41,12 @@ for (let i = 2; i < process.argv.length; i++) {
   }
 }
 
-if (!daysArg && !untilArg) {
+// 完全无参数才打印用法；只给机器码 = 永久授权码（--days/--until 才是临时码）
+if (!machineArg && !daysArg && !untilArg) {
   console.log('用法: node electron/keygen.js [机器码] [--days 天数 | --until YYYYMMDD]');
-  console.log('示例: node electron/keygen.js A1B2-C3D4-E5F6-0718 --days 3');
-  console.log('      node electron/keygen.js --days 3        (省略机器码 = 为本机生成)');
-  console.log('      node electron/keygen.js <机器码>        (省略 --days/--until = 永久授权码)');
+  console.log('示例: node electron/keygen.js A1B2-C3D4-E5F6-0718 --days 3   (3 天临时码)');
+  console.log('      node electron/keygen.js --days 3                      (省略机器码 = 为本机生成)');
+  console.log('      node electron/keygen.js A1B2-C3D4-E5F6-0718           (只给机器码 = 永久授权码)');
   process.exit(1);
 }
 
@@ -70,7 +71,7 @@ if (daysArg) {
   const ymd = fmtYmd(expiry);
   code = computeTempLicenseCode(machineCode, ymd);
   note = '临时授权码,有效期至 ' + ymdText(ymd) + ' 当天 24:00';
-} else {
+} else if (untilArg) {
   const ymd = String(untilArg).replace(/[^0-9]/g, '');
   if (!/^\d{8}$/.test(ymd)) {
     console.log('--until 需为 8 位日期,如 --until 20261211');
@@ -78,11 +79,15 @@ if (daysArg) {
   }
   code = computeTempLicenseCode(machineCode, ymd);
   note = '临时授权码,有效期至 ' + ymdText(ymd) + ' 当天 24:00';
+} else {
+  // 只给机器码(或仅省略临时参数):永久授权码
+  code = computeLicenseCode(machineCode);
+  note = '永久授权码';
 }
 
-if (!machineArg) {
-  // 为本机生成时顺带给出永久码,方便对照/改发永久授权
-  code += '\n永久码: ' + computeLicenseCode(machineCode);
+if (!machineArg && !daysArg && !untilArg) {
+  // 为本机且未指定临时参数时顺带给出永久码,方便对照/改发永久授权
+  note += '\n永久码: ' + computeLicenseCode(machineCode);
 }
 
 console.log('机器码: ' + machineCode + (machineArg ? '' : '(本机)'));
