@@ -1,5 +1,5 @@
 <template>
-  <demo-page title="码对绑定" description="产品PVD码（1码）支持从表格文件按行顺序自动带出（绑定成功自动下延到下一个未绑定码），也可扫码/手动输入；再扫油墨追溯码（2码）完成配对，装箱场景切换「出货直绑」直接绑出货码（4码），一箱装多件逐对绑定。绑定清单可导出 Excel 文档。">
+  <demo-page title="码对绑定" description="产品PVD码（1码）支持从表格文件按行顺序自动带出（绑定成功自动下延到下一个未绑定码），也可扫码/手动输入；再扫油墨追溯码（2码）完成配对，装箱场景切换「出货直绑」直接绑出货码（4码），一箱装多件逐对绑定，第③步扫油墨追溯码（一次保留）随每件直绑自动配对油墨。绑定清单/出货直绑清单均可导出 Excel 文档。">
     <!-- 后台同步状态条：绑定数据自动上传局域网服务器（配置地址后启用）；积压/断连醒目提示 -->
     <div class="sync-bar" :class="{ 'sync-warn': syncPending > 0 || (!syncOk && syncBaseUrl) }">
       <i :class="syncBaseUrl ? (syncOk ? 'el-icon-upload el-icon-success' : 'el-icon-warning') : 'el-icon-info'"></i>
@@ -20,7 +20,7 @@
       </el-popover>
     </div>
     <!-- 区块 1：扫码配对（1码=产品PVD码，2码=油墨追溯码/4码=出货码，两码齐自动保存） -->
-    <demo-block :index="1" title="扫码配对" description="产品PVD码可从表格文件按行顺序自动带出（绑定成功自动下延），也可扫码枪/摄像头扫描或手动输入；再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。">
+    <demo-block :index="1" title="扫码配对" description="产品PVD码可从表格文件按行顺序自动带出（绑定成功自动下延），也可扫码枪/摄像头扫描或手动输入；再按绑定模式扫油墨追溯码或出货码，两码齐后自动保存（重绑即覆盖）。出货直绑可加扫第③步油墨追溯码（一次保留），每件直绑自动写入油墨配对；直绑先于油墨码完成时，油墨码录入后自动补配。">
       <!-- 产品PVD码表格数据源（按绑定模式各自记忆）：桌面版实时读取（轮询 mtime 自动刷新），
            浏览器降级为上传快照；切换绑定模式自动恢复该模式上次选的表格 -->
       <div v-if="hasExcelApi" class="source-bar">
@@ -55,8 +55,8 @@
           <el-radio-button label="ship">出货直绑（1↔4）</el-radio-button>
         </el-radio-group>
       </div>
-      <!-- 油墨时效管控：仅油墨配对模式，超时锁定第 ② 步油墨追溯码录入 -->
-      <div v-if="bindMode === 'pair'" class="ink-bar" :class="inkExpired ? 'ink-warn' : 'ink-ok'">
+      <!-- 油墨时效管控：pair 模式管控第 ② 步油墨码录入；ship 模式管控第 ③ 步自动配对油墨码录入 -->
+      <div v-if="inkBarVisible" class="ink-bar" :class="inkExpired ? 'ink-warn' : 'ink-ok'">
         <i :class="inkExpired ? 'el-icon-warning' : 'el-icon-circle-check'"></i>
         <span v-if="!inkChangedAt">首次使用请先确认油墨状态：更换油墨后点击右侧按钮开始 4 小时时效计时</span>
         <span v-else-if="inkExpired">油墨已超过 4 小时，请更换油墨后点击「已更换油墨」确认，否则无法录入油墨追溯码</span>
@@ -73,12 +73,13 @@
             <template slot="append">#{{ nextPvdRow.pos + 1 }}</template>
           </el-input>
           <span v-if="digitInput && digitInput !== nextPvdRow.code" class="off-queue-tip">
-            当前录入 {{ digitInput }}（跳序），<el-button type="text" size="mini" @click="clearPair">回到队头</el-button>
+            当前录入 {{ digitInput }}（跳序），<el-button type="text" size="mini"
+              @click="bindMode === 'ship' ? backToHead() : clearPair()">回到队头</el-button>
           </span>
         </template>
         <el-input v-else v-model="digitInput" size="small" class="code-input"
           placeholder="产品PVD码（字母/数字组合），扫码或手动输入" @keyup.enter.native="saveCurrent" />
-        <el-button size="small" icon="el-icon-camera" @click="openScan">摄像头</el-button>
+        <el-button size="small" icon="el-icon-camera" @click="openScan('digit')">摄像头</el-button>
       </div>
       <div class="code-row" :class="{ active: step === 'label' }">
         <span class="row-label step-tag">② {{ bindMode === 'pair' ? '油墨追溯码' : '出货码' }}</span>
@@ -86,16 +87,28 @@
           :placeholder="bindMode === 'pair' ? '油墨追溯码，扫码或手动输入' : '出货码（4码），扫码或手动输入'"
           :disabled="bindMode === 'pair' && inkExpired" @keyup.enter.native="saveCurrent" />
         <el-button size="small" icon="el-icon-camera" :disabled="bindMode === 'pair' && inkExpired"
-          @click="openScan">摄像头</el-button>
+          @click="openScan('label')">摄像头</el-button>
         <!-- 第②步保留提示：保存成功后码值留在框内，换新码才需要清空 -->
         <el-button v-if="labelRetained" type="text" size="mini" class="label-clear"
-          @click="clearPair">换新码</el-button>
+          @click="bindMode === 'ship' ? clearLabelOnly() : clearPair()">{{ bindMode === 'ship' ? '换新出货码' : '换新码' }}</el-button>
+      </div>
+      <!-- 第③步（仅出货直绑）：油墨追溯码一次保留，随每件直绑自动写入油墨配对；
+           4 小时时效管控与配对模式一致，超时锁定录入 -->
+      <div v-if="bindMode === 'ship'" class="code-row" :class="{ active: !inkInput.trim() }">
+        <span class="row-label step-tag">③ 油墨追溯码（自动配对）</span>
+        <el-input v-model="inkInput" size="small" class="code-input"
+          placeholder="油墨追溯码，扫码或手动输入（一次保留，随直绑自动配对）"
+          :disabled="inkExpired" @keyup.enter.native="fillInkStep(inkInput)" />
+        <el-button size="small" icon="el-icon-camera" :disabled="inkExpired"
+          @click="openScan('ink')">摄像头</el-button>
+        <el-button v-if="inkRetained" type="text" size="mini" class="label-clear"
+          @click="clearInkInput">换新油墨码</el-button>
       </div>
       <div class="btn-row">
         <el-button type="primary" size="small" :loading="saving" @click="saveCurrent">
           {{ bindMode === 'pair' ? '保存配对' : '保存直绑' }}</el-button>
         <el-button size="small" @click="clearPair">清空重扫</el-button>
-        <span class="tip-text">扫码枪在页面任意位置扫码；{{ bindMode === 'pair' ? '油墨码保存后保留，扫下一个产品PVD码即自动配对' : '出货码保存后保留，扫下一个产品PVD码即自动装箱' }}</span>
+        <span class="tip-text">扫码枪在页面任意位置扫码；{{ bindMode === 'pair' ? '油墨码保存后保留，扫下一个产品PVD码即自动配对' : '出货码、油墨码保存后均保留，扫下一个产品PVD码即自动装箱并配对油墨' }}</span>
       </div>
       <div v-if="lastMsg.text" class="pair-msg" :class="'msg-' + lastMsg.type">{{ lastMsg.text }}</div>
       <!-- 自动连绑状态条：扫一次油墨码/出货码后整表自动绑定，可随时停止 -->
@@ -115,7 +128,7 @@
           <el-option v-for="d in docs" :key="d.id" :value="d.id" :label="d.name" />
         </el-select>
         <el-button type="primary" plain size="small" icon="el-icon-download" :loading="exporting"
-          :disabled="!filteredPairs.length" @click="exportExcel">导出 Excel</el-button>
+          :disabled="!filteredPairs.length" @click="exportExcel('pair')">导出 Excel</el-button>
         <span class="rec-count">共 {{ filteredPairs.length }} 条配对</span>
       </div>
       <el-table :data="pagedPairs" size="mini" border>
@@ -143,6 +156,8 @@
         <el-select v-model="filterDocId" size="small" class="filter-select" clearable placeholder="全部文档">
           <el-option v-for="d in docs" :key="d.id" :value="d.id" :label="d.name" />
         </el-select>
+        <el-button type="primary" plain size="small" icon="el-icon-download" :loading="exporting"
+          :disabled="!filteredShipPairs.length" @click="exportExcel('ship')">导出 Excel</el-button>
         <span class="rec-count">共 {{ filteredShipPairs.length }} 条直绑</span>
       </div>
       <el-table :data="pagedShipPairs" size="mini" border>
@@ -165,7 +180,7 @@
     </demo-block>
 
     <scan-dialog :visible.sync="scanVisible" :continuous="true"
-      :tip="step === 'digit' ? '对准产品PVD码，识别后自动配对/装箱' : (bindMode === 'pair' ? '对准油墨追溯码，识别后自动完成本对保存' : '对准出货码，识别后自动完成本件直绑')"
+      :tip="scanTarget === 'ink' ? '对准油墨追溯码，一次保留随直绑自动配对' : (step === 'digit' ? '对准产品PVD码，识别后自动配对/装箱' : (bindMode === 'pair' ? '对准油墨追溯码，识别后自动完成本对保存' : '对准出货码，识别后自动完成本件直绑'))"
       @scan="onScanCode" />
   </demo-page>
 </template>
@@ -177,7 +192,8 @@
  * 业务：产品 PVD 码（1码，字母/数字组合）与油墨追溯码（2码）配对（一个油墨码连续挂
  * 多个 PVD，喷油墨后逐件配对），归属文档，清单可导出 Excel；装箱场景切换「出货直绑」
  * 模式：扫 PVD 码直接绑出货码（4码），一个 PVD 同时只在一个箱（ship-pairs 仓，重绑即
- * 覆盖），一箱可装多个 PVD 码。
+ * 覆盖），一箱可装多个 PVD 码；出货直绑第③步扫油墨追溯码（一次保留，可跳过），
+ * 每件直绑落库时同笔自动写入油墨配对（pair-bindings），免回配对模式重复扫码。
  *
  * 油墨时效管控（仅油墨配对模式）：喷码油墨须每 4 小时更换，操作工点「已更换油墨」
  * 记录时间戳（localStorage 单机计时），超时（或首次未确认）锁定第 ② 步油墨追溯码
@@ -247,9 +263,12 @@ export default {
       bindMode: 'pair', // 绑定模式：pair 油墨配对（1↔2）/ ship 出货直绑（1↔4）
       digitInput: '', // ① 产品PVD码（字母/数字组合，两模式共用）
       labelInput: '', // ② 油墨追溯码（pair 模式）/ 出货码（ship 模式）
-      step: 'digit', // 当前扫码步骤：digit 待扫 PVD 码 / label 待扫第 ② 步码
+      step: 'digit', // 当前扫码步骤：digit 待扫 PVD 码 / label 待扫第 ② 步码（③ 油墨码为保留式录入，不占步骤态）
       scanVisible: false,
+      scanTarget: 'digit', // 摄像头扫码目标步骤（digit/label/ink），扫码枪不经过此分发
       saving: false,
+      inkInput: '', // ③ 油墨追溯码（仅 ship 模式）：一次保留，随每件直绑自动写入油墨配对
+      pendingInkDigits: [], // ship 待补配油墨的 PVD（先直绑后录油墨码的会话内精确清单）
       pairs: [], // 配对记录全量（按时间倒序，本地分页）
       shipPairs: [], // 直绑记录全量（按时间倒序，本地分页）
       filterDocId: null, // null=全部文档 / 文档 id（配对与直绑清单共用）
@@ -363,6 +382,15 @@ export default {
      */
     labelRetained () {
       return !!this.labelInput.trim() && this.step === 'digit';
+    },
+    /** 第 ③ 步油墨码保留态（仅 ship 有意义）：直绑保存不清油墨码，换墨才需要清 */
+    inkRetained () {
+      return this.bindMode === 'ship' && !!this.inkInput.trim();
+    },
+    /** 油墨时效条可见性：pair 常显；ship 在已录油墨码或已过期时显示
+     *（过期必须显示：否则「已更换油墨」按钮无处可点，第③步录入会死锁） */
+    inkBarVisible () {
+      return this.bindMode === 'pair' || !!this.inkInput.trim() || this.inkExpired;
     },
     /** 自动连绑状态条文案（autoRun 为 true 时展示在消息区上方） */
     autoRunText () {
@@ -720,7 +748,8 @@ export default {
      *（油墨配对与出货直绑表格各自独立，切过去就是该模式上次的工作状态） */
     onModeChange () {
       this.autoRun = false;
-      this.clearPair();
+      this.clearPair(); // 连带清空 ③ 油墨码（inkInput），两模式录入现场互不残留
+      this.pendingInkDigits = []; // 待补配清单随模式切换清空（跨模式补配无意义）
       this.stopPolling();
       this.sourcePath = '';
       this.sourceName = '';
@@ -746,13 +775,17 @@ export default {
       }
     },
     /* ---------- 扫码填入（三通道共用） ---------- */
-    openScan () {
+    openScan (target) {
+      // 摄像头目标步骤（digit/label/ink）：第③步油墨码有专用入口，扫码结果按目标步骤分发
+      this.scanTarget = target || 'digit';
       this.scanVisible = true;
     },
     onGunCode (code) {
       this.fillByStep(code);
     },
     onScanCode (code) {
+      // 按打开摄像头时的目标步骤分发（扫码枪全局扫描不经过此处，仍按当前步骤语义处理）
+      if (this.scanTarget === 'ink') return this.fillInkStep(code);
       this.fillByStep(code);
     },
     /**
@@ -763,10 +796,13 @@ export default {
      *   ① 在队列且未绑定：队头码视为确认、非队头码允许跳序（warn 提示）；
      *     第 ② 步已有保留码时直接自动保存（连扫节奏：PVD → 油墨 → PVD → 油墨…）
      *   ② 在队列但已绑定：拒绝（重绑请先在绑定清单删除）；
-     *   ③ 不在队列：视为第 ② 步码（油墨追溯码/出货码），队头码自动补位
+     *   ③ 不在队列：非 PVD 码转 ②/③ 缺失步骤分流（ship 三码节奏见 fillLabelStep；
+     *     pair 视为第 ② 步码），队头码自动补位
      * - 无表格（手动模式）：digit 步只收 isPvdCode 且结构上非规则码的码
      *   （splitRuleCode 命中即拒绝，防止把纯字母数字的规则码误当 PVD）
-     * pair 模式下油墨时效过期（或未确认）时第 ② 步录入一律拒绝
+     * pair 模式下油墨时效过期（或未确认）时第 ② 步录入一律拒绝。
+     * ship 模式：扫码枪全局扫码保持「非 PVD 码 = 出货码」语义（两条链路码型相同不可
+     * 区分，避免把先扫的油墨码误存为出货码）；油墨码走第 ③ 步专用入口（见 fillInkStep）
      */
     fillByStep (raw) {
       const code = String(raw || '').trim();
@@ -792,10 +828,9 @@ export default {
             this.step = 'label';
             if (code === this.nextPvdRow.code) {
               return this.say('ok', '产品PVD码已确认：' + code + '，请扫' +
-                (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+                (this.bindMode === 'pair' ? '油墨追溯码' : '出货码（③ 油墨码可先在下方录入，一次保留自动配对）'));
             }
-            return this.say('warn', '已跳序录入（不在队头）：' + code + '，请扫' +
-              (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+            return this.say('warn', '已跳序录入（不在队头）：' + code + '，请扫出货码');
           }
           // 不在队列：连续扫码节奏下必是第 ② 步码，队头码自动补位后按第 ② 步处理
           this.digitInput = this.nextPvdRow.code;
@@ -811,8 +846,7 @@ export default {
           return this.saveCurrent();
         }
         this.step = 'label';
-        this.say('ok', '产品PVD码已录入：' + code + '，请扫' +
-          (this.bindMode === 'pair' ? '油墨追溯码' : '出货码'));
+        this.say('ok', '产品PVD码已录入：' + code + '，请扫出货码（③ 油墨码可先在下方录入，一次保留自动配对）');
         return;
       }
       this.fillLabelStep(code);
@@ -844,8 +878,49 @@ export default {
         return this.say('warn', (this.bindMode === 'pair' ? '油墨追溯码' : '出货码') +
           '与产品PVD码相同，请扫' + (this.bindMode === 'pair' ? '标签上的码' : '箱上的码'));
       }
+      // ship：枪扫码值与已保留的③油墨码完全一致——油墨码与出货码码型不可区分，
+      // 但与刚录入的油墨码逐字符相同几乎必是误扫油墨标签，拦截防止覆盖出货码
+      if (this.bindMode === 'ship' && this.inkInput.trim() && code === this.inkInput.trim()) {
+        return this.say('warn', '扫到的是已保留的油墨追溯码（③ 已录入），出货码请扫箱上的码：' + code);
+      }
       this.labelInput = code;
       this.saveCurrent(); // 两码齐自动保存（保存成功后启动自动连绑，见 savePair/saveDirect）
+    },
+    /**
+     * 第 ③ 步专用入口（仅 ship 模式：专用摄像头扫码 / ③输入框回车确认共用）：
+     * 收油墨追溯码一次保留（不自动触发保存，等下一件 PVD 码带来时随直绑同笔配对）；
+     * 校验与 ② 同标准：非队列 PVD、非纯数字、不与 PVD/出货码重复、时效内。
+     * 与已保留值相同视为「回车确认」（v-model 手输场景）：不重复提示，仅补跑待补配
+     */
+    fillInkStep (raw) {
+      const code = String(raw || '').trim();
+      if (!code) return;
+      if (this.autoRun) {
+        return this.say('warn', '自动连绑进行中，已忽略本次录入；如需换油墨码请先点击「停止连绑」');
+      }
+      if (this.inkExpired) {
+        return this.say('warn', '油墨已超过 4 小时（或未确认），请更换油墨并点击「已更换油墨」后再扫油墨追溯码');
+      }
+      if (this.pvdCodes.some(p => p.code === code)) {
+        return this.say('warn', '扫到的是表格中的产品PVD码，不是油墨追溯码，已忽略：' + code);
+      }
+      if (isDigitCode(code)) {
+        return this.say('warn', '油墨追溯码不能为纯数字码（疑似产品PVD码），已忽略：' + code);
+      }
+      if (code === this.digitInput.trim() || code === this.labelInput.trim()) {
+        return this.say('warn', '油墨追溯码与产品PVD码/出货码相同，请核对后重扫');
+      }
+      if (code !== this.inkInput.trim()) {
+        this.inkInput = code;
+        this.say('ok', '油墨追溯码已录入（保留）：' + code + '，扫产品PVD码即自动装箱并配对油墨');
+      } else {
+        // 手输回车确认路径（v-model 已先行写入）：给一条与扫码路径对等的确认反馈
+        this.say('ok', '油墨追溯码已确认（保留）：' + code);
+      }
+      // 油墨码到账即补配：先直绑后录油墨的待补 PVD 立即补上（异步不阻塞录入；确认场景幂等）
+      this.backfillInkPairs(code).then(n => {
+        if (n > 0) this.say('ok', '已自动补配油墨 ' + n + ' 件（此前直绑未配油墨的记录）');
+      });
     },
     /* ---------- 自动连绑（扫一次油墨码/出货码后整表自动逐条绑定） ---------- */
     /**
@@ -859,9 +934,10 @@ export default {
       if (this.autoRun) return;
       this.autoRun = true;
       while (this.autoRun) {
-        // 退出条件：无表格队列 / 无保留的第 ② 步码 / 油墨超时（pair 模式锁定录入）
+        // 退出条件：无表格队列 / 无保留的第 ② 步码 / 油墨超时（pair 锁 ②、ship 锁 ③ 自动配对油墨）
         if (!this.pvdCodes.length || !this.labelInput.trim() ||
-          (this.bindMode === 'pair' && this.inkExpired)) {
+          (this.bindMode === 'pair' && this.inkExpired) ||
+          (this.bindMode === 'ship' && this.inkInput.trim() && this.inkExpired)) {
           this.autoRun = false;
           break;
         }
@@ -892,8 +968,84 @@ export default {
       this.autoRun = false; // 清空重扫即中断自动连绑
       this.digitInput = '';
       this.labelInput = '';
+      this.inkInput = ''; // 出货直绑第③步自动配对油墨码一并清空（单清 ②/③ 用下方专用方法）
       this.step = 'digit';
       this.say('', '');
+    },
+    /** 回到队头（ship 跳序场景）：只清第 ① 步录入，保留 ② 出货码 / ③ 油墨码继续连扫 */
+    backToHead () {
+      this.digitInput = '';
+      this.step = 'digit';
+      this.say('', '');
+    },
+    /** 换新出货码（ship ② 保留态）：只清 ② 出货码，③ 油墨码保留（换箱不换墨） */
+    clearLabelOnly () {
+      this.labelInput = '';
+      this.step = 'label';
+      this.say('ok', '出货码已清空，请扫新出货码');
+    },
+    /** 换新油墨码（ship ③ 保留态）：只清 ③ 油墨码，换墨后重扫 */
+    clearInkInput () {
+      this.inkInput = '';
+      this.say('ok', '油墨追溯码已清空，请扫新油墨码');
+    },
+    /**
+     * 补配油墨（ship 模式）串行入口：连续扫入不同油墨码时按序排队补配，
+     * 避免两轮循环并发读写 pendingInkDigits 互相覆盖（运行期间新入队项会被
+     * 上一轮的结果赋值抹掉，导致该直绑永远漏配油墨）
+     */
+    backfillInkPairs (ink) {
+      const run = () => this.runBackfill(ink);
+      // 共享链保证多轮补配串行（上一轮失败也继续下一轮，fillInkStep 不 await 各自排队）；
+      // 返回值挂在本轮 run 之后——调用方（fillInkStep）拿到的是自己这轮的补配条数，
+      // 而非链上最后一轮的结果；错误统一转 0，链路不因单轮异常中断
+      const p = this._inkChain ? this._inkChain.then(run, run) : run();
+      this._inkChain = p.then(() => 0, () => 0);
+      return p.then(n => n || 0, () => 0);
+    },
+    /**
+     * 补配油墨单轮执行：把「先直绑、油墨码后录入」期间积攒的待补 PVD
+     * （pendingInkDigits，仅本会话内精确记录，不回溯历史）逐条补写油墨配对，
+     * 新配对沿用各直绑记录的文档归属，保持两条链路文档一致。
+     * 返回本轮补配成功的条数（单条失败不中断，保留在待补清单下轮可再补）
+     */
+    async runBackfill (ink) {
+      if (!this.pendingInkDigits.length) return 0;
+      // 快照后逐条处理：本轮只补快照内的项；运行期间新入队的待补项
+      // （如并发 inkless 直绑）保留进下一轮，不会被本轮结果赋值抹掉
+      const snapshot = this.pendingInkDigits.slice();
+      const byDigit = {};
+      for (let i = 0; i < this.shipPairs.length; i++) {
+        const p = this.shipPairs[i];
+        const d = String((p && p.digitCode) || '').trim();
+        if (d && !byDigit[d]) byDigit[d] = p; // 同 PVD 直绑唯一（重绑覆盖），取首条即可
+      }
+      const remain = [];
+      let done = 0;
+      for (let i = 0; i < snapshot.length; i++) {
+        const digit = snapshot[i];
+        const sp = byDigit[digit];
+        // 直绑记录已不存在（被删除）：直接出队不再补
+        if (!sp) continue;
+        try {
+          await savePairBinding({
+            digitCode: digit,
+            labelCode: ink,
+            docId: sp.docId,
+            docName: sp.docName,
+            createdAt: this.nowStr()
+          });
+          queueBinding('pair-save', { digitCode: digit, labelCode: ink, docId: sp.docId, docName: sp.docName });
+          done++;
+        } catch (e) {
+          remain.push(digit); // 单条失败保留待补，不中断其余补配
+        }
+      }
+      // 快照长度之后的追加项 = 本轮运行期间新入队的待补项，并入保留清单
+      const during = this.pendingInkDigits.slice(snapshot.length);
+      this.pendingInkDigits = remain.concat(during);
+      if (done) await this.refreshAll();
+      return done;
     },
     /**
      * 保存配对。返回 true=已落库（自动连绑循环据此继续）、false=空输入/校验拒绝/保存失败。
@@ -959,18 +1111,23 @@ export default {
         this.saving = false;
       }
     },
-    /* ---------- 出货直绑保存（v8：1码 ↔ 4码 装箱直绑） ---------- */
+    /* ---------- 出货直绑保存（v8：1码 ↔ 4码 装箱直绑 + ③油墨自动配对） ---------- */
     /**
      * 保存出货直绑。返回 true=已落库（自动连绑循环据此继续）、false=校验拒绝或保存失败。
-     * 成功后出货码保留（同一箱连续装多件）、只清第 ① 步；有表格队列时自动启动/延续连绑。
+     * 成功后出货码、油墨码均保留（同一箱连续装多件 / 同一油墨连续配对）、只清第 ① 步；
+     * 有表格队列时自动启动/延续连绑。
+     * ③ 油墨码有保留值时随本件直绑同笔自动写入油墨配对（pair-bindings + pair-save 同步）：
+     * 一个 PVD 同时只在一个箱、只配一个油墨码，直绑覆盖时油墨配对同步覆盖，两链路一致；
+     * 不扫 ③ 则仅直绑（油墨配对可跳过，兼容不需要油墨链路的场景）
      */
     async saveDirect () {
       let digit = this.digitInput.trim();
       const ship = this.labelInput.trim();
+      const ink = this.inkInput.trim();
       // 表格模式：第 ① 步未录入（只读展示未经过扫码确认）时自动取队头码，
       // 手动输入第 ② 步码后直接回车/点保存也能按顺序完成绑定
       if (!digit && this.nextPvdRow) digit = this.nextPvdRow.code;
-      if (!digit && !ship) return false;
+      if (!digit && !ship && !ink) return false;
       if (!digit || !ship) {
         this.say('warn', digit ? '还差出货码，请扫第 ② 步' : '还差产品PVD码，请扫第 ① 步');
         return false;
@@ -987,6 +1144,17 @@ export default {
         this.say('warn', '两个码相同，请核对后重扫');
         return false;
       }
+      // 油墨配对附加校验：码值不得与 PVD/出货码相同（与 savePair 同标准）
+      if (ink && (ink === digit || ink === ship)) {
+        this.say('warn', '油墨追溯码与产品PVD码/出货码相同，请核对后重扫');
+        return false;
+      }
+      // 油墨时效闸门（与 savePair 同标准）：已扫 ③ 进入油墨链路后，超时不得产生新油墨配对；
+      // 未扫 ③（inkless 装箱）不受限。提示操作工确认换墨并扫新油墨码
+      if (ink && this.inkExpired) {
+        this.say('warn', '油墨已超过 4 小时（或未确认），请更换油墨、点「已更换油墨」并扫新油墨码后再保存');
+        return false;
+      }
       this.saving = true;
       try {
         const doc = await this.resolveDoc();
@@ -998,20 +1166,46 @@ export default {
           docName: doc.docName,
           createdAt: this.nowStr()
         });
+        // 记录本件直绑是否已实际写入油墨配对（区分「有油墨码但写库失败」的待补场景）
+        let inkInked = false;
+        // ③ 油墨码保留值随本件直绑自动配对；savePairBinding 只删同 PVD 旧关系，
+        // 与直绑「重绑即覆盖」口径一致，两链路对同一 PVD 始终指向同一箱/同一油墨；
+        // 未配油墨（inkless）时记入待补清单，油墨码录入后自动补配。
+        // 油墨配对失败不回滚直绑（直绑已落库，回滚会产生更复杂的补偿逻辑）：
+        // 单独提示 + 记入待补清单，油墨码下次录入时自动补配
+        if (ink) {
+          try {
+            await savePairBinding({
+              digitCode: digit,
+              labelCode: ink,
+              docId: doc.docId,
+              docName: doc.docName,
+              createdAt: this.nowStr()
+            });
+            inkInked = true;
+          } catch (inkErr) {
+            if (!this.pendingInkDigits.some(d => d === digit)) this.pendingInkDigits.push(digit);
+            this.say('warn', '直绑已保存，油墨配对写入失败（稍后自动补配）：' + ((inkErr && inkErr.message) || '未知错误'));
+          }
+        } else if (!this.pendingInkDigits.some(d => d === digit)) {
+          this.pendingInkDigits.push(digit);
+        }
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
-        // 本机落库成功：投递后台同步（异步不阻塞，失败自动重试）
+        // 本机落库成功：投递后台同步（异步不阻塞，失败自动重试）；
+        // 油墨配对仅在本机写入成功时上报（写入失败走待补清单，补配成功后由补配流程上报）
         queueBinding('ship-save', { digitCode: digit, shipmentCode: ship, docId: doc.docId, docName: doc.docName });
-        // 出货码保留（同一箱连续装多件）：只清第 ① 步、回到第 ① 步
+        if (inkInked) queueBinding('pair-save', { digitCode: digit, labelCode: inkInked, docId: doc.docId, docName: doc.docName });
+        // 出货码、油墨码均保留（同一箱连续装多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
         this.step = 'digit';
         if (this.nextPvdRow) {
           // 队列还有未绑定码：提示下一个并启动/延续自动连绑（首件成功即开始整表连绑）
-          this.say('ok', '直绑成功：' + digit + ' → ' + ship +
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : '（未配油墨）') +
             (doc.docName ? '（' + doc.docName + '）' : '') + '，下一个：' + this.nextPvdRow.code);
           if (!this.autoRun) this.startAutoRun();
         } else {
-          this.say('ok', '直绑成功：' + digit + ' → ' + ship +
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : '（未配油墨）') +
             (doc.docName ? '（' + doc.docName + '）' : '') +
             (this.pvdCodes.length ? '，表格队列已全部绑定' : ''));
         }
@@ -1065,27 +1259,33 @@ export default {
           if (e && e.message) this.$message.error(e.message);
         });
     },
-    /* ---------- Excel 对照表导出（需求 2） ---------- */
-    async exportExcel () {
-      if (!this.filteredPairs.length) return;
+    /* ---------- Excel 对照表导出（需求 2：配对清单 + 直绑清单共用落盘逻辑） ---------- */
+    async exportExcel (kind) {
+      // 事件绑定统一传 'pair'/'ship'；直绑清单字段与配对清单同构，仅列名/仓不同
+      const isShip = kind === 'ship';
+      const list = isShip ? this.filteredShipPairs : this.filteredPairs;
+      if (!list.length) return;
       this.exporting = true;
       try {
         const docLabel = (this.filterDocId == null || this.filterDocId === '')
           ? '全部文档'
           : (this.currentFilterDocName() || '未分组');
+        const listName = isShip ? '出货直绑清单' : '码对绑定清单';
+        const secondCol = isShip ? '出货码（4码）' : '油墨追溯码';
         // AOA 组表：标题行（系统名）+ 信息行（文档/导出时间）+ 明细——两码均在列
         const rows = [
-          ['华源湘条码追溯系统 —— 码对绑定清单'],
+          ['华源湘条码追溯系统 —— ' + listName],
           ['文档', docLabel, '导出时间', this.nowStr()],
-          ['序号', '产品PVD码', '油墨追溯码', '所属文档', '绑定时间']
+          ['序号', '产品PVD码', secondCol, '所属文档', '绑定时间']
         ];
-        this.filteredPairs.forEach((p, i) => {
-          rows.push([i + 1, p.digitCode, p.labelCode, p.docName || '未分组', p.createdAt]);
+        list.forEach((p, i) => {
+          const second = isShip ? p.shipmentCode : p.labelCode;
+          rows.push([i + 1, p.digitCode, second, p.docName || '未分组', p.createdAt]);
         });
         const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), '码对绑定清单');
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), listName);
         const stamp = this.nowStr().replace(/[-: ]/g, '');
-        const fileName = '码对绑定清单-' + docLabel + '-' + stamp + '.xlsx';
+        const fileName = listName + '-' + docLabel + '-' + stamp + '.xlsx';
         // 桌面版经主进程保存对话框写盘；浏览器 dev 无 electronAPI，降级为浏览器下载
         if (window.electronAPI && window.electronAPI.exportExcelFile) {
           const u8 = new Uint8Array(XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
