@@ -30,6 +30,8 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import dapan
+import daily
 import duanxian
 from screener import (MIN_BARS, base_filter, eval_one, fetch_universe,
                       fetch_universe_tencent, sizing)
@@ -39,6 +41,7 @@ from zuanqian import (check_signal, compute_indicators, ema_series, enable_ansi,
                       fetch_kline, find_box, load_config,
                       resolve_targets, run_backtest, scan_symbol, summarize,
                       watchlist)
+import value
 
 # 与 zuanqian.py / screener.py 默认参数保持一致（界面可覆盖部分）
 DEFAULTS = dict(days=600, capital=1_000_000, risk=1.0, commission=0.0003,
@@ -257,6 +260,39 @@ def api_sync():
             buf.write(f"同步失败: {type(e).__name__}: {e}")
     out = ANSI_RE.sub("", buf.getvalue()).strip()
     return {"output": out or "没有需要同步的内容"}
+
+
+def api_dapan():
+    """五大指数最新状态（dapan.collect_rows，复盘先看大盘）。"""
+    rows, asof = dapan.collect_rows()
+    return {"asof": asof, "rows": rows}
+
+
+def api_dapan_sync():
+    """把指数收盘记录补齐/追加到 src/大盘/*.md（dapan.py 逻辑，幂等）。"""
+    buf = io.StringIO()
+    with SYNC_LOCK, redirect_stdout(buf):
+        try:
+            dapan.sync_all()
+        except Exception as e:  # 单只失败在函数内部已跳过，这里兜底整体异常
+            buf.write(f"同步失败: {type(e).__name__}: {e}")
+    out = ANSI_RE.sub("", buf.getvalue()).strip()
+    return {"output": out or "没有需要同步的内容"}
+
+
+def api_value(q):
+    """价值投资分析（value.py：估值硬模型 + 安全边际）。"""
+    token = (q.get("symbol") or [""])[0].strip()
+    if not token:
+        raise ValueError("缺少标的参数 symbol（6 位代码或名称）")
+    res = value.analyze(token)
+    return {"report": res["report"], "name": res["name"], "price": res["price"]}
+
+
+def api_daily():
+    """每日分析报告（daily.py：大盘+持仓+候选股+执行价位+条件单，写入 reports/）。"""
+    text, csv_path = daily.build_report()
+    return {"report": text, "csv": csv_path.name if csv_path else ""}
 
 
 # ------------------------------------------------- 全市场选股（整合 screener.py）
@@ -501,6 +537,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(api_quotes(q))
             elif u.path == "/api/sync":
                 self._json(api_sync())
+            elif u.path == "/api/dapan":
+                self._json(api_dapan())
+            elif u.path == "/api/dapan/sync":
+                self._json(api_dapan_sync())
+            elif u.path == "/api/value":
+                self._json(api_value(q))
+            elif u.path == "/api/daily":
+                self._json(api_daily())
             elif u.path == "/api/screener":
                 self._json(api_screener_start(q))
             elif u.path == "/api/screener/progress":
@@ -686,8 +730,12 @@ tbody tr:hover{background:#151c25}
         </label>
         <button id="btn-q-refresh" class="small">立即刷新</button>
         <button id="btn-sync" class="small" title="15:00 后把当日收盘记录追加到 src/*.md（幂等，可重复执行）">收盘同步</button>
+        <button id="btn-dapan-sync" class="small" title="把指数收盘记录补齐/追加到 src/大盘/*.md（幂等，可重复执行）">大盘同步</button>
+        <button id="btn-value" class="small" title="对输入框第一个标的做价值投资分析（估值模型+安全边际，value.py）">价值分析</button>
+        <button id="btn-daily" class="small" title="生成每日分析报告：大盘+持仓+候选股+执行价位+条件单（写入 reports/，daily.py）">每日报告</button>
       </div>
     </div>
+    <div id="dapan-body" class="empty">大盘指数载入中…</div>
     <div id="quote-body" class="empty">载入自选股行情…</div>
     <div id="quote-detail"></div>
     <div id="sync-out" style="margin-top:14px"></div>
@@ -788,7 +836,7 @@ function switchTab(name){
   $("#pane-quote").hidden = name!=="quote";
   $("#pane-screen").hidden = name!=="screen";
   $("#pane-dx").hidden = name!=="dx";
-  if(name==="quote") loadHoldings(true);
+  if(name==="quote"){ loadHoldings(true); loadDapan(); }
 }
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 
@@ -1326,7 +1374,7 @@ function renderQuoteDetail(items){
   }).join("");
 }
 $("#btn-quote").onclick=runQuote;
-$("#btn-q-refresh").onclick=()=>loadHoldings();
+$("#btn-q-refresh").onclick=()=>{ loadHoldings(); loadDapan(); };
 $("#q-interval").onchange=setQuoteInterval;
 $("#btn-sync").onclick=async()=>{
   const btn=$("#btn-sync"); busy(btn,true,"同步中…");
@@ -1433,6 +1481,69 @@ function renderScreen(res){
 }
 $("#btn-screen").onclick=startScreen;
 $("#btn-scsv").onclick=()=>exportCsv(screenRows,screenMode==="预备箱体"?"预备箱体.csv":"选股信号.csv");
+
+/* ---------------- 大盘指数（dapan.py，复盘先看大盘） ---------------- */
+async function loadDapan(){
+  const body=$("#dapan-body");
+  try{
+    const j=await api("api/dapan");
+    if(!j.rows||!j.rows.length){ body.className="empty"; body.textContent="暂无指数数据"; return; }
+    let h='<div class="card"><div class="table-wrap"><table><thead><tr>'+
+      "<th>指数</th><th class='num'>收盘</th><th class='num'>涨跌</th>"+
+      "<th class='num'>ma5</th><th class='num'>ma13</th><th class='num'>ma60</th>"+
+      "<th class='num'>MACD柱</th><th>量能</th></tr></thead><tbody>";
+    for(const r of j.rows){
+      if(r["状态"]){ h+='<tr><td>'+esc(r["名称"])+'</td><td colspan="7" style="color:var(--dim)">'+esc(r["状态"])+"</td></tr>"; continue; }
+      h+="<tr><td><b>"+esc(r["名称"])+"</b></td>"+
+        '<td class="num">'+fmt(r["收盘"])+"</td>"+
+        '<td class="num '+cls(r["涨跌%"])+'">'+pctS(r["涨跌%"])+"</td>"+
+        '<td class="num">'+fmt(r["ma5"])+"</td>"+
+        '<td class="num">'+fmt(r["ma13"])+"</td>"+
+        '<td class="num">'+fmt(r["ma60"])+"</td>"+
+        '<td class="num '+cls(r["macd柱"])+'">'+fmt(r["macd柱"])+"</td>"+
+        "<td>"+esc(r["量能"])+"</td></tr>";
+    }
+    h+="</tbody></table></div><div style='color:var(--dim);font-size:12px;margin-top:6px'>数据截至 "+esc(j.asof||"—")+
+       "（今日未收盘时为上一交易日）；15:00 后点「大盘同步」把当日记录追加到 src/大盘/*.md</div></div>";
+    body.className=""; body.innerHTML=h;
+  }catch(e){ body.className="empty"; body.textContent="大盘指数载入失败: "+e.message; }
+}
+$("#btn-dapan-sync").onclick=async()=>{
+  const btn=$("#btn-dapan-sync"); busy(btn,true,"同步中…");
+  try{
+    const j=await api("api/dapan/sync");
+    $("#sync-out").innerHTML='<div class="card"><h3>大盘同步结果（追加到 src/大盘/*.md，已有记录自动跳过）</h3>'+
+      '<div class="sync-out">'+esc(j.output||"没有需要同步的内容")+"</div></div>";
+    toast("大盘同步已执行");
+  }catch(e){ toast("大盘同步失败: "+e.message,true); }
+  finally{ busy(btn,false); }
+};
+
+/* ---------------- 价值分析（value.py）与每日报告（daily.py） ---------------- */
+$("#btn-value").onclick=async()=>{
+  const sym=$("#codes").value.split(",")[0].trim();
+  if(!sym){ toast("请先在输入框填写标的（6 位代码或名称）",true); return; }
+  const btn=$("#btn-value"); busy(btn,true,"分析中…");
+  try{
+    const j=await api("api/value?symbol="+encodeURIComponent(sym));
+    $("#sync-out").innerHTML='<div class="card"><h3>价值分析：'+esc(j.name||"")+
+      '（现价 '+esc(j.price)+"）</h3>"+
+      '<pre style="white-space:pre-wrap;font-size:13px;line-height:1.6">'+esc(j.report||"")+"</pre></div>";
+    toast("价值分析完成");
+  }catch(e){ toast("价值分析失败: "+e.message,true); }
+  finally{ busy(btn,false); }
+};
+$("#btn-daily").onclick=async()=>{
+  const btn=$("#btn-daily"); busy(btn,true,"生成中…");
+  try{
+    const j=await api("api/daily");
+    $("#sync-out").innerHTML='<div class="card"><h3>每日分析报告'+
+      (j.csv?'（条件单清单：reports/'+esc(j.csv)+"）":"（今日无候选股，无条件单）")+
+      '</h3><pre style="white-space:pre-wrap;font-size:13px;line-height:1.6">'+esc(j.report||"")+"</pre></div>";
+    toast("每日报告已生成");
+  }catch(e){ toast("每日报告生成失败: "+e.message,true); }
+  finally{ busy(btn,false); }
+};
 """
 
 
