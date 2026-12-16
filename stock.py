@@ -3,15 +3,15 @@
 """A股实时行情查询工具（数据源：腾讯财经公开接口，仅用标准库，零第三方依赖）
 
 用法:
-  python stock.py                   查询 src/ 自选股与 src/高股息/ 观察池现价
+  python stock.py                   查询 src/ 自选股与 src/高股息/、src/定价权/、src/高分红/ 观察池现价
   python stock.py -w 5              自选股行情每 5 秒自动刷新
   python stock.py 600030 300750     按代码查询（自动识别沪/深/北交易所）
   python stock.py 中信证券 万华化学  按名称查询（stocks.json 优先，腾讯搜索兜底）
 
 说明:
   - 自选股名单取自 src/*.md 文件名，成本取自标题「目前成本（xx.xx）」
-  - src/高股息/*.md 为高股息观察池（文件名即名称，标题无成本行），
-    行情单独成表展示、不计盈亏，收盘后同样追加当日收盘记录
+  - src/高股息/*.md、src/定价权/*.md、src/高分红/*.md 为观察池（文件名即名称，
+    标题无成本行），行情单独成表展示、不计盈亏，收盘后同样追加当日收盘记录
   - 股票名称与代码的映射保存在 stocks.json，可自行增删；未收录的名称会自动
     通过腾讯搜索接口匹配，并把结果写回 stocks.json
   - 接口返回的是最近一次行情快照；收盘后/休市期间显示最后成交数据
@@ -32,7 +32,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
-WATCH_DIR = SRC_DIR / "高股息"   # 高股息观察池（子目录，不参与持仓盈亏）
+# 观察池（子目录，不参与持仓盈亏）：行情单独成表、收盘后同样追加当日记录
+WATCH_DIRS = {
+    "高股息": SRC_DIR / "高股息",
+    "定价权": SRC_DIR / "定价权",
+    "高分红": SRC_DIR / "高分红",
+}
+WATCH_DIR = WATCH_DIRS["高股息"]   # 兼容 guxi.py（高股息建仓辅助专用）
 CONFIG_FILE = ROOT / "stocks.json"
 
 QUOTE_API = "https://qt.gtimg.cn/q={}"
@@ -249,6 +255,11 @@ def load_watchlist(config):
     return _load_md_entries(WATCH_DIR, config)
 
 
+def load_watch_pools(config):
+    """读取全部观察池（高股息、定价权）：返回 [(池名, 条目列表), ...]。"""
+    return [(name, _load_md_entries(d, config)) for name, d in WATCH_DIRS.items()]
+
+
 # ---------------- 当日收盘数据同步（追加到 src/*.md） ----------------
 
 def _beijing_now():
@@ -363,8 +374,8 @@ def _strip_check_blocks(lines):
 
 
 def sync_daily_entries(config):
-    """15:00 后运行时，把当日收盘记录追加到 src/*.md 与 src/高股息/*.md
-    （已有当日记录则跳过）。
+    """15:00 后运行时，把当日收盘记录追加到 src/*.md 与各观察池
+    （src/高股息/、src/定价权/、src/高分红/，已有当日记录则跳过）。
 
     口径默认不复权（以文件最后一条记录自动校验，不符时改用前复权），
     MACD柱=2×(DIF-DEA)、量能按较昨日成交量比值描述；价格小数位沿用
@@ -377,8 +388,9 @@ def sync_daily_entries(config):
     today_cn = f"{now.month}月{now.day}日"
     today_iso = now.strftime("%Y-%m-%d")
     md_files = sorted(SRC_DIR.glob("*.md"))
-    if WATCH_DIR.is_dir():
-        md_files += sorted(WATCH_DIR.glob("*.md"))
+    for d in WATCH_DIRS.values():
+        if d.is_dir():
+            md_files += sorted(d.glob("*.md"))
     for md in md_files:
         name = md.stem
         symbol = guess_symbol(config[name]) if name in config else None
@@ -525,16 +537,18 @@ def _render_quote_rows(entries, quotes):
 
 def render_holdings(config):
     holdings = load_holdings(config)
-    watchlist = load_watchlist(config)
-    if not holdings and not watchlist:
+    pools = load_watch_pools(config)
+    if not holdings and not any(entries for _, entries in pools):
         print(f"未在 {SRC_DIR} 找到自选股（*.md）")
         return
-    quotes = fetch_quotes([h["symbol"] for h in holdings + watchlist if h["symbol"]])
+    all_entries = holdings + [e for _, entries in pools for e in entries]
+    quotes = fetch_quotes([h["symbol"] for h in all_entries if h["symbol"]])
     _render_quote_rows(holdings, quotes)
-    if watchlist:
-        print()
-        print(BOLD + "高股息观察池（src/高股息/，未建仓）" + RESET)
-        _render_quote_rows(watchlist, quotes)
+    for label, entries in pools:
+        if entries:
+            print()
+            print(BOLD + f"{label}观察池（src/{label}/，未建仓）" + RESET)
+            _render_quote_rows(entries, quotes)
 
 
 def render_detail(symbols):
