@@ -358,7 +358,7 @@ export function deleteBatch (id) {
 
 /**
  * 按规则码检索关联检测记录：走 rule-codes 倒排索引按码精确命中
- * （生成端 saveBatch 时写入，见 QcLabel.vue generateAll → syncBatch），
+ * （生成端 saveBatch 时写入；生成端标签生成页已下线，存量索引仅供溯源查询回看），
  * 替代旧版「遍历全部批次全部记录」的全表扫描，批次积累后回查不再变慢。
  * 匹配大小写不敏感（供方首字母段可能存在大小写差异，索引统一按大写存取）。
  * @param {string} code 规则码（完整码值）
@@ -706,17 +706,12 @@ export function findPairByDigit (code) {
   const target = String(code || '').trim();
   if (!target) return Promise.resolve(null);
   return openDb().then(db => new Promise((resolve, reject) => {
-    let hit = null;
+    // 索引 get()：命中返回首条（同 PVD 唯一由写入覆盖保证），无命中返回 undefined。
+    // 勿改回 openCursor：命中分支若不 continue 也不 resolve，Promise 会永久挂起
+    // （曾因此「查到已存在的配对反而挂死」，与 findShipPairByDigit 同款 get 模式）
     const tx = db.transaction(PAIR_STORE, 'readonly');
-    const req = tx.objectStore(PAIR_STORE).index('digitCode').openCursor(IDBKeyRange.only(target));
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (cursor) {
-        hit = cursor.value;
-      } else {
-        resolve(hit);
-      }
-    };
+    const req = tx.objectStore(PAIR_STORE).index('digitCode').get(target);
+    req.onsuccess = () => resolve(req.result || null);
     tx.onerror = () => reject(tx.error || new Error('查询码对绑定失败'));
     tx.onabort = () => reject(tx.error || new Error('查询码对绑定已中止'));
   }));
@@ -732,18 +727,17 @@ export function findPairByLabel (code) {
   const target = String(code || '').trim().toUpperCase();
   if (!target) return Promise.resolve(null);
   return openDb().then(db => new Promise((resolve, reject) => {
-    let hit = null;
+    // 全仓扫（labelCode 大小写宽松比对，无同口径索引）：命中即 resolve 结束遍历。
+    // 勿写「命中后不 continue」——游标停止后 onsuccess 不再触发，Promise 会永久挂起
+    // （同 findPairByDigit 教训：查到已存在的配对反而挂死）
     const tx = db.transaction(PAIR_STORE, 'readonly');
     const req = tx.objectStore(PAIR_STORE).openCursor();
     req.onsuccess = () => {
       const cursor = req.result;
-      if (cursor) {
-        const b = cursor.value;
-        if (String(b.labelCode || '').toUpperCase() === target) hit = b;
-        if (!hit) cursor.continue();
-      } else {
-        resolve(hit);
-      }
+      if (!cursor) return resolve(null);
+      const b = cursor.value;
+      if (String(b.labelCode || '').toUpperCase() === target) return resolve(b);
+      cursor.continue();
     };
     tx.onerror = () => reject(tx.error || new Error('查询码对绑定失败'));
     tx.onabort = () => reject(tx.error || new Error('查询码对绑定已中止'));
