@@ -74,7 +74,10 @@ module.exports = {
         test: /\.(woff2?|eot|ttf|otf)(\?.*)?$/,
         loader: 'url-loader',
         options: {
-          limit: 10000,
+          // 字体必须内联为 data URL：Electron 以 file:// 加载页面时 @font-face 请求
+          // 走 CORS 校验，opaque origin（null）一律被拒，外置字体文件导致图标全变方块
+          //（Element UI 图标字体 woff 28KB / ttf 56KB，内联后 CSS 增大可忽略）
+          limit: 100000,
           name: utils.assetsPath('fonts/[name].[hash:7].[ext]')
         }
       }
