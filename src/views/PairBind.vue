@@ -226,15 +226,15 @@ import DemoBlock from '@/components/DemoBlock';
 import ScanDialog from '@/components/ScanDialog';
 // PVD/数字码判定与规则码拆段：多页共用的唯一判定（src/common/qc-code-rules.js）
 import { isPvdCode, isDigitCode, splitRuleCode } from '@/common/qc-code-rules';
-// Excel 解析管线（与生成页/绑定页共用的唯一实现，防止解析规则漂移）：
+// Excel 解析管线（多页共用的唯一实现，防止解析规则漂移；历史消费页已下线）：
 // PairBind 只借用其读表与列识别结果，在原始 rows 上自识别 PVD 码列
 import { parseQcExcel } from '@/common/qc-excel';
 // 绑定关系后台同步：落库成功后异步投递（断网续传，不阻塞产线操作）
 import { queueBinding, flush as flushQueue, getQueueState } from '@/common/sync-queue';
-// 扫码枪（USB/蓝牙 HID 键盘模式）全局输入监听，与绑定页共用同一实现
+// 扫码枪（USB/蓝牙 HID 键盘模式）全局输入监听，与溯源查询页共用同一实现
 import { createScannerGun } from '@/common/scanner-gun';
 import {
-  saveDoc, listDocs,
+  saveDoc, listDocs, findPairByDigit,
   savePairBinding, listPairBindings, deletePairBinding,
   saveShipPair, listShipPairBindings, deleteShipPairBinding
 } from '@/common/qc-db';
@@ -242,16 +242,21 @@ import {
 const PAGE_SIZE = 100;
 const INK_WINDOW_MS = 4 * 60 * 60 * 1000; // 油墨时效窗口：4 小时
 const INK_LS_KEY = 'qc-ink-changed-at'; // 上次更换油墨时间戳（localStorage，单机计时）
-// 实时监听轮询间隔（ms）：stat 只探测 mtime，变化才重读全文件（与扫码绑定页同节奏）
+// 实时监听轮询间隔（ms）：stat 只探测 mtime，变化才重读全文件
 const POLL_INTERVAL = 3000;
 // 码对页数据源路径记忆键（JSON map：bindMode → 路径）：
-// 油墨配对与出货直绑各自选各自的 PVD 表格（产线与装箱用的表不同），互不覆盖；
-// 与扫码绑定页 qc-bind-source-path 也分开
+// 油墨配对与出货直绑各自选各自的 PVD 表格（产线与装箱用的表不同），互不覆盖
 const PVD_SOURCE_PATH_KEY = 'qc-pair-source-paths';
 
 // PVD 列识别噪声排除：位数放开后 OK/NG 判定值（纯字母）与纯数字序号也会命中
 // isPvdCode，列识别时把它们排除，防止判定/序号列被误认成 PVD 码列
 const isJudgeNoise = s => /^(OK|NG)$/i.test(s) || isDigitCode(s);
+
+// 跨机补配重试间隔（ms）：1号机扫油墨配对 → 上报（入队即触发上传）→ 2号机反查命中，15s 内收敛
+const SYNC_INK_RETRY_MS = 15000;
+// 跨机补配放弃时限（ms）：30 分钟内服务器始终没有该 PVD 的配对（纯 inkless 产品）即停止重试，
+// 防止整表 inkless 装箱场景下待查清单每 15s 无限打服务器
+const SYNC_INK_GIVEUP_MS = 30 * 60 * 1000;
 
 export default {
   components: { DemoPage, DemoBlock, ScanDialog },
@@ -269,6 +274,8 @@ export default {
       saving: false,
       inkInput: '', // ③ 油墨追溯码（仅 ship 模式）：一次保留，随每件直绑自动写入油墨配对
       pendingInkDigits: [], // ship 待补配油墨的 PVD（先直绑后录油墨码的会话内精确清单）
+      pendingSyncInkDigits: [], // ship 跨机补配待查清单：直绑时服务器暂无该 PVD 配对，定时反查收敛
+      pendingSyncInkAt: {}, // 待查清单入队时间戳 map（digit → ms），超时放弃防无限重试
       pairs: [], // 配对记录全量（按时间倒序，本地分页）
       shipPairs: [], // 直绑记录全量（按时间倒序，本地分页）
       filterDocId: null, // null=全部文档 / 文档 id（配对与直绑清单共用）
@@ -432,6 +439,11 @@ export default {
     this._inkTimer = setInterval(() => {
       this.inkNow = Date.now();
     }, 30000);
+    // 跨机补配定时器：ship 模式下周期性向服务器反查待补 PVD 的油墨配对
+    // （其他工位先扫油墨后直绑时，配对事件晚于直绑到达，靠重试收敛）
+    this._syncInkTimer = setInterval(() => {
+      this.retrySyncInkBackfill();
+    }, SYNC_INK_RETRY_MS);
   },
   beforeDestroy () {
     if (this._stopGun) {
@@ -440,6 +452,8 @@ export default {
     }
     clearInterval(this._inkTimer);
     this._inkTimer = null;
+    clearInterval(this._syncInkTimer);
+    this._syncInkTimer = null;
     clearInterval(this._syncTimer);
     this._syncTimer = null;
     this.stopPolling(); // 路由切走清理轮询定时器，避免后台空转
@@ -695,6 +709,8 @@ export default {
       if (this.syncBaseUrl) {
         window.electronAPI.getSyncStatus().then(res => {
           this.syncOk = !!(res && res.ok);
+          // 服务器恢复在线即解除跨机补配的查询熔断，恢复反查
+          if (this.syncOk) this._syncInkFailAt = 0;
         }).catch(() => { this.syncOk = false; });
       } else {
         this.syncOk = false;
@@ -750,6 +766,8 @@ export default {
       this.autoRun = false;
       this.clearPair(); // 连带清空 ③ 油墨码（inkInput），两模式录入现场互不残留
       this.pendingInkDigits = []; // 待补配清单随模式切换清空（跨模式补配无意义）
+      this.pendingSyncInkDigits = []; // 跨机待同步清单同理清空（重进 ship 模式后由新直绑重建）
+      this.pendingSyncInkAt = {}; // 入队时间戳一并清空（放弃时限按新会话重新起算）
       this.stopPolling();
       this.sourcePath = '';
       this.sourceName = '';
@@ -1047,6 +1065,113 @@ export default {
       if (done) await this.refreshAll();
       return done;
     },
+    /* ---------- 跨机自动补配油墨（ship 模式） ---------- */
+    /**
+     * 直绑落库后反查该 PVD 的油墨配对并补齐本机三码链路。
+     * 场景：油墨配对在其他工位完成（先扫 PVD↔油墨码），本机装箱直绑时第③步未扫油墨码。
+     * 查找顺序：本机优先 → 服务器补空白。
+     *   本机优先：操作工在本机扫的 ③ 油墨码 / 本机既有配对是本机操作事实，
+     *   绝不允许被镜像值覆盖（服务器值只填「本机没有」的空白，后写赢口径不被破坏）。
+     *   他机重绑新油墨后本机旧值的收敛：下一次同 PVD 重绑直绑时按当时事实重查。
+     *   服务器命中（本机无此配对）→ 镜像写入本机 pair-bindings（沿用直绑文档归属；
+     *   不回投 pair-save，该值本来就来自服务器，重复上报徒增事件量）。
+     * @param {string} digit 产品PVD码
+     * @param {object} doc 本次直绑归属的文档 { docId, docName }（镜像落库归属用）
+     * @returns {Promise<object|null>} { label, source: 'local'|'server' }；未命中/不可用返回 null
+     */
+    async syncInkFromServer (digit, doc) {
+      // 本机优先：已有配对直接采用（操作工扫的码/此前镜像，均不重写不覆盖）
+      try {
+        const local = await findPairByDigit(digit);
+        if (local && local.labelCode) {
+          return { label: String(local.labelCode), source: 'local' };
+        }
+      } catch (e) { /* 本机查询失败继续走服务器，不阻断直绑 */ }
+      // 服务器反查：仅 Electron 且已配置同步服务时可用；网络级连续失败后熔断跳过
+      // （服务器宕机时避免每件直绑/每轮重试都干等 3s 查询超时，拖慢自动连绑节奏）
+      if (!(window.electronAPI && window.electronAPI.querySync) || !this.syncBaseUrl) return null;
+      if (this._syncInkFailAt && Date.now() - this._syncInkFailAt < 60000) return null;
+      try {
+        const r = await window.electronAPI.querySync('pair', digit);
+        // role='digit'：必须是「该码作为产品PVD码」的配对（防扫到油墨码视角的误镜像）
+        if (!(r && r.ok && r.data && r.data.pair && r.data.role === 'digit')) return null;
+        const label = String(r.data.pair.labelCode || '').trim();
+        if (!label) return null;
+        // TOCTOU 防覆盖：反查期间操作工可能刚扫了 ③（写库已发生）——镜像前重读本机，
+        // 出现本机配对即放弃镜像（操作工本机输入优先于跨机镜像，后写赢口径不被破坏）
+        try {
+          const recheck = await findPairByDigit(digit);
+          if (recheck && recheck.labelCode) {
+            return { label: String(recheck.labelCode), source: 'local' };
+          }
+        } catch (e2) { /* 重读失败按无本机配对继续镜像 */ }
+        // 镜像落库：沿用本次直绑的文档归属（同一件产品的三条绑定归同一文档）；
+        // 写库失败按未命中返回空，调用方保持待补状态（清单在，下轮重试）
+        await savePairBinding({
+          digitCode: digit,
+          labelCode: label,
+          docId: doc.docId,
+          docName: doc.docName,
+          createdAt: this.nowStr()
+        });
+        return { label: label, source: 'server' };
+      } catch (e) {
+        // 网络级失败记录时间戳触发 60s 熔断；写库失败同样走熔断（下轮重试再试）
+        this._syncInkFailAt = Date.now();
+        return null;
+      }
+    },
+    /**
+     * 定时跨机补配：对「直绑时服务器暂无配对」的 PVD 周期性反查
+     *（1号机后扫油墨的时序——配对事件晚于直绑到达服务器）。
+     * 串行执行防并发重入；单条失败保留下一轮再试；命中或超时限即出队。
+     * 返回本轮同步成功条数。
+     */
+    async runSyncInkBackfill () {
+      if (!this.pendingSyncInkDigits.length) return 0;
+      const snapshot = this.pendingSyncInkDigits.slice();
+      const remain = [];
+      let done = 0;
+      for (let i = 0; i < snapshot.length; i++) {
+        const digit = snapshot[i];
+        // 直绑记录已不存在（被删除/换箱重绑走了别的链路）：出队不再补
+        const sp = this.shipPairs.find(p => String(p && p.digitCode) === digit);
+        if (!sp) continue;
+        const got = await this.syncInkFromServer(digit, { docId: sp.docId, docName: sp.docName });
+        if (got && got.label) {
+          // 本机兜底命中的场景（如操作工已事后扫③）同样视为已收敛，出队停止重试
+          done++;
+          delete this.pendingSyncInkAt[digit];
+        } else {
+          // 超时放弃（纯 inkless 产品服务器上永远不会出现）：释放重试压力
+          const queuedAt = this.pendingSyncInkAt[digit] || 0;
+          if (queuedAt && Date.now() - queuedAt > SYNC_INK_GIVEUP_MS) {
+            delete this.pendingSyncInkAt[digit];
+          } else {
+            remain.push(digit);
+          }
+        }
+      }
+      // 快照长度之后的追加项 = 本轮运行期间新入队的待补项，并入保留清单
+      const during = this.pendingSyncInkDigits.slice(snapshot.length);
+      this.pendingSyncInkDigits = remain.concat(during);
+      if (done) await this.refreshAll();
+      return done;
+    },
+    /**
+     * 跨机补配串行入口：与 runBackfill（操作工扫③补配）共用同一条 _inkChain，
+     * 两条补配通道串行执行——同一 PVD 可能同时在两个待补清单里，
+     * 并发写 pair-bindings 会互相覆盖（谁后写谁赢不确定）且上报口径分裂。
+     * 定时器每 15s 触发一轮，多轮触发自动排队。
+     */
+    retrySyncInkBackfill () {
+      // 仅 ship 模式 + 配置了服务器 + 在线时执行；离线静默（清单保留，恢复后自动收敛）
+      if (this.bindMode !== 'ship' || !this.syncBaseUrl || !this.syncOk) return 0;
+      const run = () => this.runSyncInkBackfill();
+      const p = this._inkChain ? this._inkChain.then(run, run) : run();
+      this._inkChain = p.then(() => 0, () => 0);
+      return p.then(n => n || 0, () => 0);
+    },
     /**
      * 保存配对。返回 true=已落库（自动连绑循环据此继续）、false=空输入/校验拒绝/保存失败。
      * 成功后油墨码保留、只清第 ① 步；有表格队列时自动启动/延续连绑
@@ -1168,11 +1293,14 @@ export default {
         });
         // 记录本件直绑是否已实际写入油墨配对（区分「有油墨码但写库失败」的待补场景）
         let inkInked = false;
+        // 跨机同步来的油墨码（来源为服务器反查命中）：不上报 pair-save（服务器已有）
+        let inkSynced = '';
         // ③ 油墨码保留值随本件直绑自动配对；savePairBinding 只删同 PVD 旧关系，
         // 与直绑「重绑即覆盖」口径一致，两链路对同一 PVD 始终指向同一箱/同一油墨；
-        // 未配油墨（inkless）时记入待补清单，油墨码录入后自动补配。
+        // 未配油墨（inkless）时走跨机自动补配：先本机后服务器反查该 PVD 的油墨配对
+        // （其他工位可能已在油墨配对机上扫过这对码并上报），命中即镜像落库三码齐；
         // 油墨配对失败不回滚直绑（直绑已落库，回滚会产生更复杂的补偿逻辑）：
-        // 单独提示 + 记入待补清单，油墨码下次录入时自动补配
+        // 单独提示 + 记入待补清单，油墨码下次录入/定时重试时自动补配
         if (ink) {
           try {
             await savePairBinding({
@@ -1187,25 +1315,46 @@ export default {
             if (!this.pendingInkDigits.some(d => d === digit)) this.pendingInkDigits.push(digit);
             this.say('warn', '直绑已保存，油墨配对写入失败（稍后自动补配）：' + ((inkErr && inkErr.message) || '未知错误'));
           }
-        } else if (!this.pendingInkDigits.some(d => d === digit)) {
-          this.pendingInkDigits.push(digit);
+        } else {
+          // inkless 直绑：立即反查一次（其他工位可能已先配好油墨并上报），
+          // 未命中则同时进两个待补清单——
+          //   pendingSyncInkDigits：定时器 15s 反查（覆盖「1号机后扫油墨」时序）
+          //   pendingInkDigits：操作工事后扫③油墨码时的本地补配（原链路不能丢）
+          const synced = await this.syncInkFromServer(digit, doc);
+          if (synced && synced.label) {
+            inkInked = true;
+            // 仅服务器镜像来源才标「跨机同步」；本机已有配对不算同步（提示不误导）
+            inkSynced = synced.source === 'server' ? synced.label : '';
+          } else {
+            if (!this.pendingInkDigits.some(d => d === digit)) this.pendingInkDigits.push(digit);
+            if (!this.pendingSyncInkDigits.some(d => d === digit)) {
+              this.pendingSyncInkDigits.push(digit);
+              this.$set(this.pendingSyncInkAt, digit, Date.now());
+            }
+          }
+        }
+        // ③ 已扫但油墨配对写入失败：也入跨机待查清单（服务器可能有该 PVD 的配对可镜像救回）
+        if (ink && !inkInked && !this.pendingSyncInkDigits.some(d => d === digit)) {
+          this.pendingSyncInkDigits.push(digit);
+          this.$set(this.pendingSyncInkAt, digit, Date.now());
         }
         // 先刷新再取「下一个」：nextPvdRow 依赖本机绑定列表，顺序反了会提示刚绑完的码
         await this.refreshAll();
         // 本机落库成功：投递后台同步（异步不阻塞，失败自动重试）；
-        // 油墨配对仅在本机写入成功时上报（写入失败走待补清单，补配成功后由补配流程上报）
+        // 油墨配对仅在本机写入成功时上报（写入失败走待补清单，补配成功后由补配流程上报）；
+        // 跨机同步来的配对不上报（服务器已有该配对，重复上报无副作用但徒增事件量）
         queueBinding('ship-save', { digitCode: digit, shipmentCode: ship, docId: doc.docId, docName: doc.docName });
-        if (inkInked) queueBinding('pair-save', { digitCode: digit, labelCode: inkInked, docId: doc.docId, docName: doc.docName });
+        if (inkInked && !inkSynced) queueBinding('pair-save', { digitCode: digit, labelCode: ink, docId: doc.docId, docName: doc.docName });
         // 出货码、油墨码均保留（同一箱连续装多件）：只清第 ① 步、回到第 ① 步
         this.digitInput = '';
         this.step = 'digit';
         if (this.nextPvdRow) {
           // 队列还有未绑定码：提示下一个并启动/延续自动连绑（首件成功即开始整表连绑）
-          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : '（未配油墨）') +
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : (inkSynced ? '（油墨：' + inkSynced + '，跨机同步）' : '（未配油墨）')) +
             (doc.docName ? '（' + doc.docName + '）' : '') + '，下一个：' + this.nextPvdRow.code);
           if (!this.autoRun) this.startAutoRun();
         } else {
-          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : '（未配油墨）') +
+          this.say('ok', '直绑成功：' + digit + ' → ' + ship + (ink ? '（油墨：' + ink + '）' : (inkSynced ? '（油墨：' + inkSynced + '，跨机同步）' : '（未配油墨）')) +
             (doc.docName ? '（' + doc.docName + '）' : '') +
             (this.pvdCodes.length ? '，表格队列已全部绑定' : ''));
         }
