@@ -1,7 +1,7 @@
 {
   "name": "huayuanxiang-trace",
   "version": "2.0.0",
-  "description": "华源湘条码追溯系统：质检标签生成/扫码绑定/码对绑定/汇总二维码/关联溯源查询",
+  "description": "华源湘条码追溯系统：码对绑定/汇总二维码/关联溯源查询",
   "author": "深圳市进欣网络科技有限公司",
   "private": true,
   "main": "electron/main.js",
@@ -16,7 +16,6 @@
     "jsqr": "^1.4.0",
     "less": "^3.9.0",
     "less-loader": "^5.0.0",
-    "qrcode": "^1.5.4",
     "vue": "^2.6.14",
     "vue-router": "^3.0.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
@@ -90,9 +89,6 @@
       "!node_modules/**/*",
       "!electron/keygen.js",
       "!server/**/*"
-    ],
-    "asarUnpack": [
-      "dist/static/**/*.btw"
     ],
     "win": {
       "icon": "build-res/icon.ico",

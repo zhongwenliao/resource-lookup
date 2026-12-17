@@ -1,5 +1,5 @@
 /**
- * 绑定关系同步队列（渲染进程共享层，PairBind/CodeBind 写入点投递）
+ * 绑定关系同步队列（渲染进程共享层，PairBind 写入点投递；历史消费者 CodeBind 已下线）
  *
  * 设计（见 openspec/changes/sync-bindings-to-server/design.md）：
  * - 本机 IndexedDB 仍是第一写入目标，落库成功后调用 queueBinding() 投递（不 await 不阻塞）

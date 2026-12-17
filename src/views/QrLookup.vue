@@ -117,8 +117,7 @@
           <div v-if="bindingRecord.machine" class="record-cell"><span class="k">检测设备</span><span class="v">{{ bindingRecord.machine }}</span></div>
         </div>
         <p class="bind-source">
-          数据来源：扫码绑定（数据源「{{ result.data.sourceName || result.data.batchFileName || '未命名' }}」）；
-          <router-link to="/bind" class="bind-manage-link">管理绑定</router-link>
+          数据来源：历史扫码绑定（数据源「{{ result.data.sourceName || result.data.batchFileName || '未命名' }}」）
         </p>
         <template v-if="bindingRecord.measures && bindingRecord.measures.length">
           <h3 class="sub-title">测量值（{{ bindingRecord.measures.length }}）</h3>
@@ -228,15 +227,15 @@
 
 <script>
 /**
- * 二维码溯源查询页 —— 与标签生成页（QcLabel.vue）并列的路由页
+ * 二维码溯源查询页
  *
  * 数据流（关联检索，先具体后宽泛）：
- *   输入/扫码 → 本机扫码绑定库（code-bindings，命中展示绑定的表格记录）
+ *   输入/扫码 → 本机历史扫码绑定库（code-bindings 存量数据，命中展示绑定的表格记录）
  *   → 出货码直绑库（ship-pairs，扫 4码 展开箱内全部产品PVD码及其油墨配对）
  *   → 码对绑定库（pair-bindings，产品PVD码/油墨追溯码双向）+ 出货直绑反查（产品码所在箱）
  *   → parseQrContent 识别 text/rule 模式 → 展示结构化溯源信息
  *   → 成功解析的记录写入 localStorage（qc-lookup-history，离线缓存，含解析结果）
- * 摄像头扫码走公共组件 ScanDialog（与绑定页共用）。全程纯前端、数据不出本机。
+ * 摄像头扫码走公共组件 ScanDialog（与码对绑定页共用）。全程纯前端、数据不出本机。
  */
 import DemoPage from '@/components/DemoPage';
 import DemoBlock from '@/components/DemoBlock';

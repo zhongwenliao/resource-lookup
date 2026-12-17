@@ -1,11 +1,9 @@
 <template>
   <div id="app">
     <license-gate>
-      <!-- 顶部导航条：品牌名 + 四个功能页并列切换 -->
+      <!-- 顶部导航条：品牌名 + 功能页并列切换（标签生成/扫码绑定已下线） -->
       <nav class="top-nav">
         <span class="brand"><i class="el-icon-place"></i> 华源湘条码追溯系统</span>
-        <router-link to="/" exact class="nav-link">标签生成</router-link>
-        <router-link to="/bind" class="nav-link">扫码绑定</router-link>
         <router-link to="/pair" class="nav-link">码对绑定</router-link>
         <router-link to="/lookup" class="nav-link">溯源查询</router-link>
       </nav>

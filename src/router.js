@@ -3,19 +3,13 @@ import Router from 'vue-router';
 
 Vue.use(Router);
 
-// 单页应用：华源湘条码追溯系统 —— 标签生成 + 扫码绑定 + 码对绑定（含出货直绑）+ 溯源查询
+// 单页应用：华源湘条码追溯系统 —— 码对绑定（含出货直绑）+ 溯源查询
 // （hash 模式，兼容 Electron file:// 协议）
+// 标签生成 / 扫码绑定已下线：根路由重定向到码对绑定，避免旧快捷方式/历史链接落空
 export default new Router({
   routes: [{
     path: '/',
-    name: 'QcLabel',
-    component: () => import(/* webpackChunkName: "qclabel" */ '@/views/QcLabel.vue'),
-    meta: { name: '质检二维码标签生成器' }
-  }, {
-    path: '/bind',
-    name: 'CodeBind',
-    component: () => import(/* webpackChunkName: "codebind" */ '@/views/CodeBind.vue'),
-    meta: { name: '扫码绑定' }
+    redirect: '/pair'
   }, {
     path: '/pair',
     name: 'PairBind',
