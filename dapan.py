@@ -18,7 +18,7 @@
 
 口径（与 stock.py / zuanqian.py 一致）:
   - 指数无复权概念，收盘点位直接取日K收盘价
-  - 均线为简单移动平均 ma5/ma13/ma60；MACD柱 = 2×(DIF−DEA)
+  - 均线为简单移动平均 ma5/ma20/ma60；MACD柱 = 2×(DIF−DEA)
   - 红涨绿跌（A股习惯）：收盘 ≥ 昨收记「红线」
   - 量能：日K成交量（腾讯口径）较昨日比值，≥1.104 放大、≤0.908 缩小
   - 指数点位固定 2 位小数
@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 from stock import (BEIJING_TZ, ENTRY_RE, VOL_DOWN, VOL_UP, _compute_series,
-                   _fmt_bar, _macd_desc, _vol_desc)
+                   _fmt_bar, _macd_desc, _sma_at, _vol_desc)
 from zuanqian import (BOLD, DIM, RESET, enable_ansi, fetch_kline, pad, paint)
 
 ROOT = Path(__file__).resolve().parent
@@ -68,10 +68,15 @@ def _score_at(bars, series, last, j):
     if last is None or j is None or j < 0 or j >= len(bars):
         return -1
     score = 0
+    mid = last.group(8)
+    if last.group(7) == "20":
+        calc_mid = series[1][j]
+    else:  # 历史 ma13 记录按 ma13 复核
+        calc_mid = _sma_at([b[1] for b in bars], int(last.group(7)), j)
     for rec, calc in ((last.group(5), bars[j][1]),
                       (last.group(6), series[0][j]),
-                      (last.group(7), series[1][j]),
-                      (last.group(8), series[2][j])):
+                      (mid, calc_mid),
+                      (last.group(9), series[2][j])):
         dec = len(rec.partition(".")[2])
         score += int(f"{calc:.{dec}f}" == rec)
     return score
@@ -114,12 +119,12 @@ def collect_rows():
         series = _compute_series(done)
         i = len(done) - 1
         close, prev_close = done[i][1], done[i - 1][1]
-        ma5, ma13, ma60, dif, bar = series
+        ma5, ma20, ma60, dif, bar = series
         rows.append({
             "名称": name, "代码": symbol, "日期": done[i][0],
             "收盘": close,
             "涨跌%": round((close / prev_close - 1) * 100, 2),
-            "ma5": ma5[i], "ma13": ma13[i], "ma60": ma60[i],
+            "ma5": ma5[i], "ma20": ma20[i], "ma60": ma60[i],
             "macd柱": bar[i],
             "量能": _vol_short(done[i][2], done[i - 1][2]),
         })
@@ -131,7 +136,7 @@ def render_table(rows, asof):
     print(BOLD + "大盘指数（复盘先看大盘）" + RESET)
     if asof:
         print(DIM + f"数据截至 {asof}（今日未收盘时为上一交易日）" + RESET)
-    header = ("指数", "收盘", "涨跌", "ma5", "ma13", "ma60", "macd柱", "量能")
+    header = ("指数", "收盘", "涨跌", "ma5", "ma20", "ma60", "macd柱", "量能")
     widths = [10, 10, 9, 10, 10, 10, 10, 8]
     print(" ".join(pad(h, w) for h, w in zip(header, widths)))
     for r in rows:
@@ -143,7 +148,7 @@ def render_table(rows, asof):
             pad(f"{r['收盘']:.{DEC}f}", widths[1], "right"),
             pad(f"{r['涨跌%']:+.{DEC}f}%", widths[2], "right"),
             pad(f"{r['ma5']:.{DEC}f}", widths[3], "right"),
-            pad(f"{r['ma13']:.{DEC}f}", widths[4], "right"),
+            pad(f"{r['ma20']:.{DEC}f}", widths[4], "right"),
             pad(f"{r['ma60']:.{DEC}f}", widths[5], "right"),
             pad(_fmt_bar(r["macd柱"], DEC), widths[6], "right"),
             pad(r["量能"], widths[7]),
@@ -199,7 +204,7 @@ def sync_file(path, name, symbol, today_iso, after_close, init_days):
         print(DIM + f"  = {name}: 记录已是最新，跳过" + RESET)
         return None
     num = int(last.group(1)) if last else 0
-    ma5, ma13, ma60, dif, bar = series
+    ma5, ma20, ma60, dif, bar = series
     entries = []
     for i in todo:
         num += 1
@@ -210,7 +215,7 @@ def sync_file(path, name, symbol, today_iso, after_close, init_days):
         entries.append(
             f"{num}. {int(date_iso[5:7])}月{int(date_iso[8:10])}日："
             f"收{'红' if close >= prev_close else '绿'}线（{close:.{DEC}f}）,"
-            f"ma5({ma5[i]:.{DEC}f}),ma13({ma13[i]:.{DEC}f}),ma60({ma60[i]:.{DEC}f})")
+            f"ma5({ma5[i]:.{DEC}f}),ma20({ma20[i]:.{DEC}f}),ma60({ma60[i]:.{DEC}f})")
         entries.append(f"{ind}1. {_macd_desc(bar[i], bar[i - 1], dif[i], DEC)}")
         entries.append(f"{ind}2. {_vol_desc(vol, prev_vol)}")
     if not text:

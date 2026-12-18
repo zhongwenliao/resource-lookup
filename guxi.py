@@ -15,7 +15,7 @@
 
 口径:
   - 技术分析用前复权日K（与 zuanqian/screener 一致）；红涨绿跌
-  - MACD柱 = 2×(DIF−DEA)，DIF=EMA12−EMA26，DEA=EMA9；均线 ma13/ma60
+  - MACD柱 = 2×(DIF−DEA)，DIF=EMA12−EMA26，DEA=EMA9；均线 ma20/ma60
   - 箱体/止损沿用钻潜体系默认参数：箱体 6~25 根 ≤3×ATR，止损=箱体下沿−0.2×ATR
   - 建仓分三批等分资金：批1 现价/回踩支撑，批2 更深回撤，批3 右侧确认
   - 状态优先级：突破信号 > 企稳分批 > 回踩挂单 > 继续观望
@@ -86,8 +86,8 @@ def analyze_one(name, symbol, p):
     close = bars[j]["close"]
     chg = (close / bars[j - 1]["close"] - 1) * 100
     closes = [b["close"] for b in bars]
-    ma13s, ma60s = sma_series(closes, 13), sma_series(closes, 60)
-    ma13, ma60 = ma13s[j], ma60s[j]
+    ma20s, ma60s = sma_series(closes, 20), sma_series(closes, 60)
+    ma20, ma60 = ma20s[j], ma60s[j]
     dif, mbar = macd_series(closes)
     atr = ind["atr"][j] or 0.0
     atr_pct = atr / close * 100
@@ -107,11 +107,11 @@ def analyze_one(name, symbol, p):
     shrink = (mbar[j] is not None and mbar[j] < 0 and mbar[j - 1] is not None
               and mbar[j - 1] < 0 and mbar[j - 2] is not None
               and abs(mbar[j]) < abs(mbar[j - 1]) < abs(mbar[j - 2]))
-    above_ma13 = ma13 is not None and close > ma13
-    ma13_up = (ma13 is not None and ma13s[j - 1] is not None and ma13 >= ma13s[j - 1])
+    above_ma20 = ma20 is not None and close > ma20
+    ma20_up = (ma20 is not None and ma20s[j - 1] is not None and ma20 >= ma20s[j - 1])
 
-    # 支撑 = 现价下方最近的关键位（箱体下沿/ma13/ma60/250日低点）
-    below = [x for x in (box_low, ma13, ma60, lo) if x is not None and x < close]
+    # 支撑 = 现价下方最近的关键位（箱体下沿/ma20/ma60/250日低点）
+    below = [x for x in (box_low, ma20, ma60, lo) if x is not None and x < close]
     support = max(below) if below else lo
     # 触发 = 现价上方最近的关键位（箱体上沿/ma60/250日高点）
     above = [x for x in (box_high, ma60, hi) if x is not None and x > close]
@@ -119,7 +119,7 @@ def analyze_one(name, symbol, p):
 
     if sig:
         state = "突破买入"
-    elif above_ma13 and (gold or shrink or ma13_up):
+    elif above_ma20 and (gold or shrink or ma20_up):
         state = "企稳分批"
     elif atr and (close - support) / atr <= SUPPORT_ATR:
         state = "回踩挂单"
@@ -171,11 +171,11 @@ def analyze_one(name, symbol, p):
         reasons.append("箱体：暂无有效横盘箱体（≤3×ATR）")
 
     sigs = [t for t, on in (("MACD金叉", gold), ("绿柱连续收窄", shrink),
-                            ("站上ma13", above_ma13), ("ma13拐头向上", ma13_up)) if on]
-    reasons.append("企稳信号：" + ("、".join(sigs) if sigs else "暂无（等站上ma13或MACD金叉）"))
+                            ("站上ma20", above_ma20), ("ma20拐头向上", ma20_up)) if on]
+    reasons.append("企稳信号：" + ("、".join(sigs) if sigs else "暂无（等站上ma20或MACD金叉）"))
 
     if state == "继续观望":
-        concl = ("企稳信号初步出现但未确认（还需站上ma13且动能修复），"
+        concl = ("企稳信号初步出现但未确认（还需站上ma20且动能修复），"
                  "等回踩支撑挂单或右侧确认" if sigs else
                  "企稳信号未出现，等回踩支撑挂单或右侧确认后再进")
     else:

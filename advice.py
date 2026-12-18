@@ -23,7 +23,7 @@
   python advice.py --sim            # 状态机回测：金叉入场+规则离场 vs 一直持有
 
 口径：前复权日K（复用 zuanqian.fetch_kline）；MACD柱=2×(DIF-DEA)，EMA递推口径与
-stock.py 追加到 src/*.md 的记录一致；均线为简单SMA（ma5/ma13/ma60）；
+stock.py 追加到 src/*.md 的记录一致；均线为简单SMA（ma5/ma20/ma60）；
 浮盈亏按前复权收盘与笔记成本价计算，标的除权期间仅供参考。
 
 仅供学习研究，不构成投资建议。
@@ -86,14 +86,14 @@ def ema_vals(values, n):
 
 
 def compute_indicators(bars):
-    """返回 dict：ma5/ma13/ma60、dif、dea、bar（MACD柱）、vol_ma20。"""
+    """返回 dict：ma5/ma20/ma60、dif、dea、bar（MACD柱）、vol_ma20。"""
     closes = [b["close"] for b in bars]
     vols = [b["vol"] for b in bars]
     dif = [a - b for a, b in zip(ema_vals(closes, 12), ema_vals(closes, 26))]
     dea = ema_vals(dif, 9)
     bar = [2 * (d - e) for d, e in zip(dif, dea)]
     vol_ma20 = sma_series(vols, 20)
-    return {"ma5": sma_series(closes, 5), "ma13": sma_series(closes, 13),
+    return {"ma5": sma_series(closes, 5), "ma20": sma_series(closes, 20),
             "ma60": sma_series(closes, 60), "dif": dif, "dea": dea,
             "bar": bar, "vol_ma20": vol_ma20}
 
@@ -231,7 +231,7 @@ def evaluate(bars, ind, risk_price):
         main_sig = ("hold", "无信号", "")
     support, src = support_of(bars, i, risk_price)
     resist = None
-    for ma in (ind["ma5"][i], ind["ma13"][i]):
+    for ma in (ind["ma5"][i], ind["ma20"][i]):
         if ma and ma > close and (resist is None or ma < resist):
             resist = ma
     return {"state": state, "main": main_sig,

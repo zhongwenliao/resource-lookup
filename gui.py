@@ -1490,7 +1490,7 @@ async function loadDapan(){
     if(!j.rows||!j.rows.length){ body.className="empty"; body.textContent="暂无指数数据"; return; }
     let h='<div class="card"><div class="table-wrap"><table><thead><tr>'+
       "<th>指数</th><th class='num'>收盘</th><th class='num'>涨跌</th>"+
-      "<th class='num'>ma5</th><th class='num'>ma13</th><th class='num'>ma60</th>"+
+      "<th class='num'>ma5</th><th class='num'>ma20</th><th class='num'>ma60</th>"+
       "<th class='num'>MACD柱</th><th>量能</th></tr></thead><tbody>";
     for(const r of j.rows){
       if(r["状态"]){ h+='<tr><td>'+esc(r["名称"])+'</td><td colspan="7" style="color:var(--dim)">'+esc(r["状态"])+"</td></tr>"; continue; }
@@ -1498,7 +1498,7 @@ async function loadDapan(){
         '<td class="num">'+fmt(r["收盘"])+"</td>"+
         '<td class="num '+cls(r["涨跌%"])+'">'+pctS(r["涨跌%"])+"</td>"+
         '<td class="num">'+fmt(r["ma5"])+"</td>"+
-        '<td class="num">'+fmt(r["ma13"])+"</td>"+
+        '<td class="num">'+fmt(r["ma20"])+"</td>"+
         '<td class="num">'+fmt(r["ma60"])+"</td>"+
         '<td class="num '+cls(r["macd柱"])+'">'+fmt(r["macd柱"])+"</td>"+
         "<td>"+esc(r["量能"])+"</td></tr>";

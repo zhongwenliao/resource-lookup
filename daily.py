@@ -122,7 +122,7 @@ def render_report(asof, dapan_rows, hold_rows, signals, watches, price_list, top
 
     L.append("## 一、大盘环境（复盘先看大盘）\n")
     if dapan_rows:
-        head = ["名称", "收盘", "涨跌%", "ma5", "ma13", "ma60", "macd柱", "量能"]
+        head = ["名称", "收盘", "涨跌%", "ma5", "ma20", "ma60", "macd柱", "量能"]
         disp = []
         for r in dapan_rows:
             if r.get("状态"):
@@ -132,7 +132,7 @@ def render_report(asof, dapan_rows, hold_rows, signals, watches, price_list, top
             disp.append({
                 "名称": r["名称"], "收盘": f"{r['收盘']:.2f}",
                 "涨跌%": f"{r['涨跌%']:+.2f}", "ma5": f"{r['ma5']:.2f}",
-                "ma13": f"{r['ma13']:.2f}", "ma60": f"{r['ma60']:.2f}",
+                "ma20": f"{r['ma20']:.2f}", "ma60": f"{r['ma60']:.2f}",
                 "macd柱": f"{r['macd柱']:.2f}", "量能": r["量能"],
             })
         L.append(_md_table(head, disp))

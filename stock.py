@@ -56,9 +56,10 @@ RED, GREEN, DIM, BOLD, RESET = "\033[31m", "\033[32m", "\033[2m", "\033[1m", "\0
 COST_RE = re.compile(r"成本\s*[（(]\s*([\d.]+)")
 
 # 当日收盘记录追加：与 src/*.md 既有记录同口径（不复权，MACD柱=2×(DIF-DEA)）
+# 均线现为 ma5/ma20/ma60；group(7) 兼容历史记录的 ma13，用于口径校验时选对应周期
 ENTRY_RE = re.compile(
     r"^(\d+)\.\s*(\d+)月(\d+)日：收(红|绿)线（([\d.]+)）,"
-    r"ma5\(([\d.]+)\),ma13\(([\d.]+)\),ma60\(([\d.]+)\)\s*$")
+    r"ma5\(([\d.]+)\),ma(13|20)\(([\d.]+)\),ma60\(([\d.]+)\)\s*$")
 
 # guxi.py 写入的建仓体检记录（与收盘记录并存，序号互不影响）
 CHECK_RE = re.compile(r"^体检\s*(\d+)月(\d+)日：")
@@ -300,27 +301,35 @@ def _sma_at(closes, n, i):
 
 
 def _compute_series(bars):
-    """计算 ma5/ma13/ma60、DIF、MACD柱（2×(DIF-DEA)）序列。"""
+    """计算 ma5/ma20/ma60、DIF、MACD柱（2×(DIF-DEA)）序列。"""
     closes = [b[1] for b in bars]
     dif = [a - b for a, b in zip(_ema(closes, 12), _ema(closes, 26))]
     bar = [2 * (d - e) for d, e in zip(dif, _ema(dif, 9))]
     n = len(closes)
     return ([_sma_at(closes, 5, i) for i in range(n)],
-            [_sma_at(closes, 13, i) for i in range(n)],
+            [_sma_at(closes, 20, i) for i in range(n)],
             [_sma_at(closes, 60, i) for i in range(n)],
             dif, bar)
 
 
 def _indicator_score(bars, series, last):
-    """用倒数第二根K线（上一交易日）对比文件最后一条记录，评估复权口径吻合度。"""
+    """用倒数第二根K线（上一交易日）对比文件最后一条记录，评估复权口径吻合度。
+
+    最后一条记录若是历史 ma13 格式，中间均线按 ma13 计算后再比对。
+    """
     if last is None or len(bars) < 2:
         return -1
     i = len(bars) - 2
+    mid = last.group(8)
+    if last.group(7) == "20":
+        calc_mid = series[1][i]
+    else:
+        calc_mid = _sma_at([b[1] for b in bars], int(last.group(7)), i)
     score = 0
     for rec, calc in ((last.group(5), bars[i][1]),
                       (last.group(6), series[0][i]),
-                      (last.group(7), series[1][i]),
-                      (last.group(8), series[2][i])):
+                      (mid, calc_mid),
+                      (last.group(9), series[2][i])):
         dec = len(rec.partition(".")[2])
         score += int(f"{calc:.{dec}f}" == rec)
     return score
@@ -429,7 +438,7 @@ def sync_daily_entries(config):
                     pass
             prev_close, prev_vol = bars[-2][1], bars[-2][2]
             close, vol = bars[-1][1], bars[-1][2]
-            ma5, ma13, ma60, dif, bar = series
+            ma5, ma20, ma60, dif, bar = series
             i = len(bars) - 1
             close_str = last.group(5) if last else ""
             dec = len(close_str.partition(".")[2])
@@ -438,7 +447,7 @@ def sync_daily_entries(config):
             num = int(last.group(1)) + 1 if last else 1
             head = (f"{num}. {today_cn}：收{'红' if close >= prev_close else '绿'}线"
                     f"（{close:.{dec}f}）,ma5({ma5[i]:.{dec}f}),"
-                    f"ma13({ma13[i]:.{dec}f}),"
+                    f"ma20({ma20[i]:.{dec}f}),"
                     f"ma60({ma60[i]:.{dec}f})")
             ind = " " * (len(str(num)) + 2)
             entry = [
