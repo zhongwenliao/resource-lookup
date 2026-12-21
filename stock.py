@@ -3,15 +3,15 @@
 """A股实时行情查询工具（数据源：腾讯财经公开接口，仅用标准库，零第三方依赖）
 
 用法:
-  python stock.py                   查询 src/ 自选股与 src/高股息/、src/定价权/、src/高分红/ 观察池现价
+  python stock.py                   查询 src/ 自选股与 src/高股息/、src/定价权/、src/高分红/、src/蓝筹/ 观察池现价
   python stock.py -w 5              自选股行情每 5 秒自动刷新
   python stock.py 600030 300750     按代码查询（自动识别沪/深/北交易所）
   python stock.py 中信证券 万华化学  按名称查询（stocks.json 优先，腾讯搜索兜底）
 
 说明:
   - 自选股名单取自 src/*.md 文件名，成本取自标题「目前成本（xx.xx）」
-  - src/高股息/*.md、src/定价权/*.md、src/高分红/*.md 为观察池（文件名即名称，
-    标题无成本行），行情单独成表展示、不计盈亏，收盘后同样追加当日收盘记录
+  - src/高股息/*.md、src/定价权/*.md、src/高分红/*.md、src/蓝筹/*.md 为观察池
+    （文件名即名称，标题无成本行），行情单独成表展示、不计盈亏，收盘后同样追加当日收盘记录
   - 股票名称与代码的映射保存在 stocks.json，可自行增删；未收录的名称会自动
     通过腾讯搜索接口匹配，并把结果写回 stocks.json
   - 接口返回的是最近一次行情快照；收盘后/休市期间显示最后成交数据
@@ -37,6 +37,7 @@ WATCH_DIRS = {
     "高股息": SRC_DIR / "高股息",
     "定价权": SRC_DIR / "定价权",
     "高分红": SRC_DIR / "高分红",
+    "蓝筹": SRC_DIR / "蓝筹",
 }
 WATCH_DIR = WATCH_DIRS["高股息"]   # 兼容 guxi.py（高股息建仓辅助专用）
 CONFIG_FILE = ROOT / "stocks.json"
@@ -257,7 +258,7 @@ def load_watchlist(config):
 
 
 def load_watch_pools(config):
-    """读取全部观察池（高股息、定价权）：返回 [(池名, 条目列表), ...]。"""
+    """读取全部观察池（高股息、定价权、高分红、蓝筹）：返回 [(池名, 条目列表), ...]。"""
     return [(name, _load_md_entries(d, config)) for name, d in WATCH_DIRS.items()]
 
 
@@ -384,7 +385,7 @@ def _strip_check_blocks(lines):
 
 def sync_daily_entries(config):
     """15:00 后运行时，把当日收盘记录追加到 src/*.md 与各观察池
-    （src/高股息/、src/定价权/、src/高分红/，已有当日记录则跳过）。
+    （src/高股息/、src/定价权/、src/高分红/、src/蓝筹/，已有当日记录则跳过）。
 
     口径默认不复权（以文件最后一条记录自动校验，不符时改用前复权），
     MACD柱=2×(DIF-DEA)、量能按较昨日成交量比值描述；价格小数位沿用
