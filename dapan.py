@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""大盘复盘工具（五大指数每日状态 + 追加式记录，仅标准库，零第三方依赖）
+"""大盘复盘工具（五大指数每日状态 + 倒序记录，仅标准库，零第三方依赖）
 
 用法:
   python dapan.py                  显示五大指数最新状态表，并把缺失交易日的
-                                   收盘记录补齐/追加到 src/大盘/*.md（幂等）
+                                   收盘记录补齐/写入 src/大盘/*.md（幂等）
   python dapan.py --init-days 60   全新文件首次补齐的历史交易日数（默认 60）
 
 说明:
   - 覆盖指数：上证指数、深证成指、创业板指、沪深300、科创50（INDICES 可增删）
   - 数据源：腾讯日K接口（zuanqian.fetch_kline，多域名自动切换，带超时）
-  - 记录追加式写入 src/大盘/<指数名>.md，格式与 src/*.md 自选股笔记同构
-    （同一正则可解析）；src/大盘/ 为子目录，不参与 stock.py 的 src/*.md 遍历
+  - 记录写入 src/大盘/<指数名>.md 的记录区（倒序，最新在前），格式与
+    src/*.md 自选股笔记同构（同一正则可解析）；src/大盘/ 为子目录，
+    不参与 stock.py 的 src/*.md 遍历
   - 15:00 前运行只补齐历史交易日、不写当日（当日未收盘）；15:00 后含当日；
     已有记录自动跳过，休市/停牌（无K线）自然跳过，可重复执行
   - 仅供学习研究，不构成投资建议
@@ -29,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 from stock import (BEIJING_TZ, ENTRY_RE, VOL_DOWN, VOL_UP, _compute_series,
-                   _fmt_bar, _macd_desc, _sma_at, _vol_desc)
+                   _fmt_bar, _macd_desc, _sma_at, _vol_desc, insert_note_block)
 from zuanqian import (BOLD, DIM, RESET, enable_ansi, fetch_kline, pad, paint)
 
 ROOT = Path(__file__).resolve().parent
@@ -64,7 +65,7 @@ def _find_index(bars, month, day):
 
 
 def _score_at(bars, series, last, j):
-    """第 j 根K线与文件末条记录的吻合度（0-4），校验记录口径。"""
+    """第 j 根K线与文件最新一条记录（倒序即首个记录块）的吻合度（0-4），校验记录口径。"""
     if last is None or j is None or j < 0 or j >= len(bars):
         return -1
     score = 0
@@ -160,7 +161,7 @@ def render_table(rows, asof):
 
 
 def sync_file(path, name, symbol, today_iso, after_close, init_days):
-    """补齐/追加单个指数的收盘记录，返回追加条数；跳过时返回 None。"""
+    """补齐/写入单个指数的收盘记录（倒序，最新在前），返回写入条数；跳过时返回 None。"""
     try:
         raw = fetch_kline(symbol, KLINE_COUNT)
     except OSError as e:
@@ -178,51 +179,55 @@ def sync_file(path, name, symbol, today_iso, after_close, init_days):
         except OSError as e:
             print(DIM + f"  - {name}: 文件读取失败（{e}），跳过" + RESET)
             return None
-    last = None
+    latest = None
     for ln in text.splitlines():
         m = ENTRY_RE.match(ln)
         if m:
-            last = m
+            latest = m
+            break
     body = [ln for ln in text.splitlines()[1:] if ln.strip()]
     series = _compute_series(done)
-    if last is None:
+    if latest is None:
         if body:  # 有内容但无标准记录：禁止盲写
             print(DIM + f"  - {name}: 未识别到标准记录格式，跳过" + RESET)
             return None
         todo = list(range(max(1, len(done) - init_days), len(done)))
     else:
-        j = _find_index(done, int(last.group(2)), int(last.group(3)))
+        j = _find_index(done, int(latest.group(2)), int(latest.group(3)))
         if j is None:
             print(DIM + f"  - {name}: 日K中找不到末条记录日期 "
-                        f"{last.group(2)}月{last.group(3)}日，跳过" + RESET)
+                        f"{latest.group(2)}月{latest.group(3)}日，跳过" + RESET)
             return None
-        if _score_at(done, series, last, j) < 3:
+        if _score_at(done, series, latest, j) < 3:
             print(DIM + f"  - {name}: 末条记录与日K计算不符（口径存疑），跳过" + RESET)
             return None
         todo = list(range(j + 1, len(done)))
     if not todo:
         print(DIM + f"  = {name}: 记录已是最新，跳过" + RESET)
         return None
-    num = int(last.group(1)) if last else 0
+    num = int(latest.group(1)) if latest else 0
     ma5, ma20, ma60, dif, bar = series
-    entries = []
+    blocks = []
     for i in todo:
         num += 1
         date_iso = done[i][0]
         close, vol = done[i][1], done[i][2]
         prev_close, prev_vol = done[i - 1][1], done[i - 1][2]
         ind = " " * (len(str(num)) + 2)
-        entries.append(
+        blocks.append([
             f"{num}. {int(date_iso[5:7])}月{int(date_iso[8:10])}日："
             f"收{'红' if close >= prev_close else '绿'}线（{close:.{DEC}f}）,"
-            f"ma5({ma5[i]:.{DEC}f}),ma20({ma20[i]:.{DEC}f}),ma60({ma60[i]:.{DEC}f})")
-        entries.append(f"{ind}1. {_macd_desc(bar[i], bar[i - 1], dif[i], DEC)}")
-        entries.append(f"{ind}2. {_vol_desc(vol, prev_vol)}")
-    if not text:
-        text = f"# {name} 大盘复盘\n"
+            f"ma5({ma5[i]:.{DEC}f}),ma20({ma20[i]:.{DEC}f}),ma60({ma60[i]:.{DEC}f})",
+            f"{ind}1. {_macd_desc(bar[i], bar[i - 1], dif[i], DEC)}",
+            f"{ind}2. {_vol_desc(vol, prev_vol)}",
+        ])
     try:
-        path.write_text(text.rstrip("\n") + "\n" + "\n".join(entries) + "\n",
-                        encoding="utf-8")
+        if not text:
+            text = f"# {name} 大盘复盘\n"
+        # 记录区倒序（最新在前）：按时间正序逐块插入记录区顶部，后插的更新块在上
+        for block in blocks:
+            text = insert_note_block(text, block)
+        path.write_text(text, encoding="utf-8")
     except OSError as e:
         print(DIM + f"  - {name}: 文件写入失败（{e}），跳过" + RESET)
         return None
@@ -235,7 +240,7 @@ def sync_file(path, name, symbol, today_iso, after_close, init_days):
 
 
 def sync_all(init_days=INIT_DAYS):
-    """把各指数缺失交易日的收盘记录补齐/追加到 src/大盘/*.md（幂等，可重复执行）。"""
+    """把各指数缺失交易日的收盘记录补齐/写入 src/大盘/*.md（倒序，幂等，可重复执行）。"""
     now = datetime.now(BEIJING_TZ)
     today_iso = now.strftime("%Y-%m-%d")
     after_close = (now.hour, now.minute) >= (15, 0)
@@ -253,7 +258,7 @@ def sync_all(init_days=INIT_DAYS):
 
 def main():
     enable_ansi()
-    ap = argparse.ArgumentParser(description="大盘复盘（五大指数状态 + 追加式记录）")
+    ap = argparse.ArgumentParser(description="大盘复盘（五大指数状态 + 倒序记录）")
     ap.add_argument("--init-days", type=int, default=INIT_DAYS,
                     help="全新文件首次补齐的历史交易日数（默认 %(default)s）")
     args = ap.parse_args()

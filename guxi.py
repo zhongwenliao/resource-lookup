@@ -4,7 +4,7 @@
   对 src/高股息/*.md 观察池逐只做「建仓体检」：趋势位置、MACD 动能、横盘
   箱体、年内回撤，给出状态结论（突破买入/企稳分批/回踩挂单/继续观望）、
   三批建仓价位与股数、止损参考与建仓理由；收盘后把当日结论回写到
-  src/高股息/<名称>.md（追加式、幂等，与 stock.py 的收盘记录并存）。
+  src/高股息/<名称>.md（插入记录区，倒序最新在前；幂等，与 stock.py 的收盘记录并存）。
 
 用法:
   python guxi.py                          体检观察池全部标的
@@ -21,14 +21,16 @@
   - 状态优先级：突破信号 > 企稳分批 > 回踩挂单 > 继续观望
   - 股数按 1 手（100股）向下取整；ETF（代码 15/51 开头）价格 3 位小数
   - 结论回写：日期取最后一根K线（周末/节假日运行标注最近交易日）；K线为
-    当日但未到 15:00 视为盘中，只展示不写入；已有同日结论则跳过
+    当日但未到 15:00 视为盘中，只展示不写入；已有同日结论则跳过；
+    记录区倒序（最新在前），同日已有收盘记录时体检块排在其后
   - 仅供学习研究，不构成投资建议
 """
 import argparse
 import sys
 from types import SimpleNamespace
 
-from stock import CHECK_RE, WATCH_DIR, _beijing_now, load_watchlist
+from stock import (CHECK_RE, WATCH_DIR, _beijing_now, insert_note_block,
+                   load_watchlist)
 from zuanqian import (BOLD, DIM, RESET, check_signal, compute_indicators,
                       enable_ansi, ema_series, fetch_kline, find_box,
                       guess_symbol, load_config, pad, paint, resolve_targets,
@@ -279,10 +281,11 @@ def build_check_block(r):
 
 
 def write_conclusions(rows, watch_map):
-    """把体检结论追加到 src/高股息/<名称>.md（幂等；盘中只展示不写入）。
+    """把体检结论写入 src/高股息/<名称>.md 的倒序记录区（幂等；盘中只展示不写入）。
 
     口径：结论日期取最后一根K线日期（周末/节假日运行标注最近交易日）；
-    K线为当日但未到 15:00 视为盘中，避免用盘中数据写结论；只追加不改写。
+    K线为当日但未到 15:00 视为盘中，避免用盘中数据写结论；记录区最新在前，
+    同日已有收盘记录时排在其后（仅插入，不改写历史记录）。
     """
     for r in rows:
         md = watch_map.get(r["symbol"])
@@ -309,8 +312,9 @@ def write_conclusions(rows, watch_map):
             print(DIM + f"  - {r['name']}: 未收盘，体检结论暂不写入" + RESET)
             continue
         try:
-            block = "\n".join(build_check_block(r))
-            md.write_text(text.rstrip("\n") + "\n" + block + "\n", encoding="utf-8")
+            block = build_check_block(r)
+            md.write_text(insert_note_block(text, block, same_date=(month, day)),
+                          encoding="utf-8")
         except OSError as e:
             print(DIM + f"  - {r['name']}: 写入失败（{e}）" + RESET)
             continue
@@ -352,7 +356,7 @@ def main():
     if not args.no_save:
         watch_map = watch_file_map(config)
         if watch_map:
-            print("\n" + BOLD + "结论回写（src/高股息/，追加式、幂等）:" + RESET)
+            print("\n" + BOLD + "结论回写（src/高股息/，倒序插入、幂等）:" + RESET)
             write_conclusions(rows, watch_map)
         else:
             print(DIM + "  - 未找到 src/高股息/ 观察池文件，跳过结论回写" + RESET)
