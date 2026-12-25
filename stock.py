@@ -14,8 +14,8 @@
     通过腾讯搜索接口匹配，并把结果写回 stocks.json
   - 接口返回的是最近一次行情快照；收盘后/休市期间显示最后成交数据
   - 查询自选股时（不带代码参数），15:00 后会自动把当日收盘记录（收盘价/
-    均线/MACD/量能描述）追加到 src/*.md 对应文件；已有当日记录则跳过，
-    可重复执行
+    均线/MACD/量能描述）写入 src/*.md 对应文件的记录区顶部（笔记记录倒序，
+    最新在前）；已有当日记录则跳过，可重复执行
 """
 import argparse
 import json
@@ -49,6 +49,7 @@ RED, GREEN, DIM, BOLD, RESET = "\033[31m", "\033[32m", "\033[2m", "\033[1m", "\0
 COST_RE = re.compile(r"成本\s*[（(]\s*([\d.]+)")
 
 # 当日收盘记录追加：与 src/*.md 既有记录同口径（不复权，MACD柱=2×(DIF-DEA)）
+# 笔记记录为倒序（最新在前、由近及远），首条记录即最新一条
 ENTRY_RE = re.compile(
     r"^(\d+)\.\s*(\d+)月(\d+)日：收(红|绿)线（([\d.]+)）,"
     r"ma5\(([\d.]+)\),ma13\(([\d.]+)\),ma60\(([\d.]+)\)\s*$")
@@ -235,7 +236,7 @@ def load_holdings(config):
     return holdings
 
 
-# ---------------- 当日收盘数据同步（追加到 src/*.md） ----------------
+# ---------------- 当日收盘数据同步（写入 src/*.md 记录区，倒序） ----------------
 
 def _beijing_now():
     return datetime.now(BEIJING_TZ)
@@ -333,10 +334,24 @@ def _vol_desc(vol, prev_vol):
     return "量能与昨日基本持平"
 
 
-def sync_daily_entries(config):
-    """15:00 后运行时，把当日收盘记录追加到 src/*.md（已有当日记录则跳过）。
+def insert_note_block(text, block):
+    """把新记录块插入倒序笔记的记录区顶部（最新在前），返回新文本（\\r\\n 行尾）。
 
-    口径默认不复权（以文件最后一条记录自动校验，不符时改用前复权），
+    block 为行列表（标题行 + 缩进子项）；记录区指首个收盘记录起的正文，
+    新记录插在其最前；无记录时追加到文件末尾。
+    """
+    lines = text.splitlines()
+    start = next((i for i, ln in enumerate(lines) if ENTRY_RE.match(ln)),
+                 len(lines))
+    new_lines = lines[:start] + list(block) + lines[start:]
+    return "\r\n".join(new_lines) + "\r\n"
+
+
+def sync_daily_entries(config):
+    """15:00 后运行时，把当日收盘记录写入 src/*.md 记录区顶部（已有当日记录则跳过）。
+
+    笔记记录为倒序（最新在前），新记录插入记录区顶部；
+    口径默认不复权（以文件最新一条记录自动校验，不符时改用前复权），
     MACD柱=2×(DIF-DEA)、量能按较昨日成交量比值描述；价格小数位沿用
     文件中最近一条记录（股票 2 位、ETF 3 位）。
     """
@@ -359,6 +374,7 @@ def sync_daily_entries(config):
                 m = ENTRY_RE.match(ln)
                 if m:
                     last = m
+                    break
             if last is None:
                 body = [ln for ln in text.splitlines()[1:] if ln.strip()]
                 if body:
@@ -372,7 +388,7 @@ def sync_daily_entries(config):
                 print(DIM + f"  - {name}: 今日K线未生成（休市或数据未更新），跳过" + RESET)
                 continue
             series = _compute_series(bars)
-            # 用文件最后一条记录校验复权口径，不符时尝试前复权
+            # 用文件最新一条记录（倒序首条）校验复权口径，不符时尝试前复权
             if last is not None and _indicator_score(bars, series, last) < 3:
                 try:
                     qbars = fetch_daily_kline(symbol, "qfq")
@@ -400,8 +416,7 @@ def sync_daily_entries(config):
                 f"{ind}1. {_macd_desc(bar[i], bar[i - 1], dif[i], dec)}",
                 f"{ind}2. {_vol_desc(vol, prev_vol)}",
             ]
-            md.write_text(text.rstrip("\n") + "\n" + "\n".join(entry) + "\n",
-                          encoding="utf-8")
+            md.write_bytes(insert_note_block(text, entry).encode("utf-8"))
             print(f"  + {name}: 已追加 {today_cn} 收盘记录（第 {num} 条）")
         except Exception as e:
             print(DIM + f"  - {name}: 同步失败（{e}），跳过" + RESET)
@@ -556,7 +571,7 @@ def main():
         symbols = list(dict.fromkeys(symbols))
         render_fn = lambda: render_detail(symbols)
     else:
-        sync_daily_entries(config)  # 收盘后自动把当日收盘记录追加到 src/*.md
+        sync_daily_entries(config)  # 收盘后自动把当日收盘记录写入 src/*.md 记录区顶部（倒序）
         render_fn = lambda: render_holdings(config)
 
     if args.watch:
