@@ -61,9 +61,13 @@ ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
 CONFIG_FILE = ROOT / "stocks.json"
 
-KLINE_URLS = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={},day,,,{},qfq",
+# 前复权日K：优先 newfqkline（新的前复权接口，返回 qfqday），fqkline 路径偶发 HTTP 501 作兜底；
+# proxy 域名的路径必须带 /ifzqgtimg 前缀
+KLINE_URLS = ("https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={},day,,,{},qfq",
+              "https://ifzq.gtimg.cn/appstock/app/newfqkline/get?param={},day,,,{},qfq",
+              "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={},day,,,{},qfq",
+              "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={},day,,,{},qfq",
               "https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={},day,,,{},qfq",
-              # proxy 域名的路径必须带 /ifzqgtimg 前缀
               "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param={},day,,,{},qfq")
 
 # 红涨绿跌（A股习惯）

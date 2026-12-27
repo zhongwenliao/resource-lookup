@@ -36,11 +36,18 @@ CONFIG_FILE = ROOT / "stocks.json"
 
 QUOTE_API = "https://qt.gtimg.cn/q={}"
 SEARCH_API = "https://smartbox.gtimg.cn/s3/?v=2&q={}&t=all"
-# 日K数据源（不复权收盘价）；主接口偶发 501 时自动切换备用域名
+# 日K数据源（不复权收盘价）；主接口偶发 501 时自动切换备用域名。
+# 前复权优先走 newfqkline（新前复权接口，返回 qfqday），旧的 fqkline 路径偶发
+# HTTP 501 仅作兜底；proxy 域名的路径必须带 /ifzqgtimg 前缀
 KLINE_APIS = (
-    ("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={},day,,,320,", False),
-    ("https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={},day,,,320,", True),
-    ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param={},day,,,320,", True),
+    ("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={},day,,,320,", None),
+    ("https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={},day,,,320,", "qfq"),
+    ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param={},day,,,320,", "qfq"),
+)
+KLINE_APIS_QFQ_NEW = (
+    ("https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={},day,,,320,qfq", "qfq"),
+    ("https://ifzq.gtimg.cn/appstock/app/newfqkline/get?param={},day,,,320,qfq", "qfq"),
+    ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={},day,,,320,qfq", "qfq"),
 )
 
 # 红涨绿跌（A股习惯）
@@ -245,11 +252,14 @@ def _beijing_now():
 def fetch_daily_kline(symbol, fq=""):
     """日K：fq='' 不复权 / 'qfq' 前复权；按日期升序返回 [(date, close, vol手), ...]。"""
     last_err = None
-    for api, supports_fq in KLINE_APIS:
-        if fq and not supports_fq:
+    apis = (KLINE_APIS_QFQ_NEW + KLINE_APIS) if fq == "qfq" else KLINE_APIS
+    for api, mode in apis:
+        if fq == "qfq" and mode != "qfq":
+            continue
+        if not fq and mode == "qfq":
             continue
         try:
-            req = urllib.request.Request(api.format(symbol) + fq,
+            req = urllib.request.Request(api.format(symbol),
                                          headers={"User-Agent": "Mozilla/5.0"})
             with open_url(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))

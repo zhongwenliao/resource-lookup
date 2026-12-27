@@ -3,3 +3,5 @@ release
 .codebuddy
 dist
 __pycache__
+.kline_cache/
+jiyao_holdings.json
