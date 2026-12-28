@@ -5,3 +5,4 @@ dist
 __pycache__
 .kline_cache/
 jiyao_holdings.json
+screener_候选.csv
